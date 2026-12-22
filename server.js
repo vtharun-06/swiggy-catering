@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createSwiggy, SwiggyError } from "./src/swiggy/index.js";
 import { DEMO_SETTINGS, DEMO_RESTAURANTS } from "./src/swiggy/demo-data.js";
-import { createDb } from "./src/db.js";
+import { createDb, sessionStore } from "./src/db.js";
 import { smartParseBrief } from "./src/ai.js";
 import { briefFromForm } from "./src/domain/brief.js";
 import { buildQuotes, DEFAULT_SETTINGS, flattenMenu, eligibility } from "./src/domain/quotes.js";
@@ -32,16 +32,18 @@ const WINDOW_REMINDER_HOURS = 60; // remind the committee 12 hours before the 48
 // Demo licence numbers: clearly marked, not real FSSAI numbers.
 const DEMO_FSSAI = { demo_r1: "DEMO-FSSAI-0001", demo_r2: "DEMO-FSSAI-0002", demo_r3: "DEMO-FSSAI-0003", demo_r4: "DEMO-FSSAI-0004", demo_r5: "DEMO-FSSAI-0005", demo_r6: "DEMO-FSSAI-0006" };
 
-export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {}) {
+export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT, hosted = HOSTED } = {}) {
   const swiggy = createSwiggy({ mode, dataDir, redirectUrl: `http://localhost:${port}/oauth/callback` });
-  const db = createDb(path.join(dataDir, `db-${mode}.json`));
-  db.data.notifications ||= [];
-  db.data.myRestaurants ||= [];
+  // Hosted (serverless) demo: one copy of the data per browser session, restored from the browser when lost.
+  const db = createDb(path.join(dataDir, `db-${mode}.json`), { multi: hosted, init: (d) => seed(d) });
+  function seed(data) {
+  data.notifications ||= [];
+  data.myRestaurants ||= [];
   if (mode === "demo") {
     for (const [id, s] of Object.entries(DEMO_SETTINGS)) {
       const r = DEMO_RESTAURANTS.find((x) => x.id === id);
-      if (!db.data.restaurants[id]) db.data.restaurants[id] = { id, name: r?.name, settings: { ...DEFAULT_SETTINGS, ...s } };
-      const rec = db.data.restaurants[id];
+      if (!data.restaurants[id]) data.restaurants[id] = { id, name: r?.name, settings: { ...DEFAULT_SETTINGS, ...s } };
+      const rec = data.restaurants[id];
       if (r) {
         rec.info ||= { areaName: r.areaName, avgRating: r.avgRating };
         rec.menuItems ||= flattenMenu({ categories: r.menu });
@@ -49,13 +51,39 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
       }
       rec.fssai ||= { number: DEMO_FSSAI[id], verified: true, demo: true };
     }
-    db.save();
+  }
   }
   const placing = new Set(); // events with an order being placed right now
   const trackCache = new Map(); // orderId -> { at, data }
 
   const app = express();
-  app.use(express.json());
+  if (hosted) {
+    app.use((req, res, next) => {
+      const sid = String(req.get("x-demo-session") || req.query.s || "").replace(/[^\w-]/g, "").slice(0, 40) || "anon";
+      sessionStore.run(sid, () => {
+        res.set("x-db-rev", String(db.data.rev || 0));
+        const json = res.json.bind(res);
+        // The browser says which copy it holds; if this server's copy is newer, send it along so the browser can
+        // keep it (the next request may land on a different server).
+        const known = Number(req.get("x-demo-rev"));
+        // This server has an older copy than the browser: don't act on it. The browser sends its copy and retries.
+        if (Number.isFinite(known) && known > (db.data.rev || 0) && req.path !== "/api/_restore") {
+          res.set("x-db-rev", String(db.data.rev || 0));
+          return res.status(409).json({ error: "Demo data is being restored, please try again.", demoBehind: true });
+        }
+        res.json = (body) => {
+          const rev = db.data.rev || 0;
+          res.set("x-db-rev", String(rev));
+          return json(Number.isFinite(known) && rev > known ? { __demoWrapped: true, body, snapshot: db.data } : body);
+        };
+        next();
+      });
+    });
+  }
+  app.use(express.json({ limit: "3mb" }));
+  if (hosted) {
+    app.post("/api/_restore", (req, res) => res.json({ restored: db.restore(req.body?.data) }));
+  }
   app.use(express.static(path.join(here, "public")));
 
   const wrap = (fn) => async (req, res) => {

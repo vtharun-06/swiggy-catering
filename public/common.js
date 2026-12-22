@@ -1,10 +1,71 @@
 // Shared helpers for all pages.
-export async function api(path, opts = {}) {
-  const res = await fetch(path, { headers: { "content-type": "application/json" }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) { const e = new Error(data.error || `Request failed (${res.status})`); e.authUrl = data.authUrl; e.fields = data.fields; throw e; }
+// On the hosted demo, servers are short-lived: each browser has its own demo data (a session id), keeps a copy of
+// it in localStorage, and puts it back whenever a server answers with an older copy. Locally this is harmless:
+// the local server never sends the x-db-rev header, so none of it runs.
+const SID_KEY = "eo-demo-session", SNAP_KEY = "eo-demo-snapshot";
+const urlSid = new URLSearchParams(location.search).get("s");
+export const demoSession = (urlSid && /^[\w-]{6,40}$/.test(urlSid)) ? urlSid : (localStorage.getItem(SID_KEY) || (() => {
+  const id = "d" + (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "") : String(Math.random()).slice(2)).slice(0, 20);
+  localStorage.setItem(SID_KEY, id); return id;
+})());
+const ownSession = demoSession === localStorage.getItem(SID_KEY);
+const readSnap = () => { try { return JSON.parse(localStorage.getItem(SNAP_KEY) || "null"); } catch { return null; } };
+let restoring = null, hosted = false;
+export const isHostedDemo = () => hosted;
+async function rawFetch(path, opts) {
+  const headers = { "content-type": "application/json", "x-demo-session": demoSession, ...(opts.headers || {}) };
+  if (ownSession) headers["x-demo-rev"] = String(readSnap()?.rev || 0);
+  return fetch(path, { ...opts, headers });
+}
+// If this server holds an older copy than this browser, put the browser's copy back. Returns true if it did.
+async function restoreIfBehind(serverRev) {
+  if (!ownSession || Number.isNaN(serverRev)) return false;
+  const snap = readSnap();
+  if (!snap || serverRev >= (snap.rev || 0)) return false;
+  const r = await rawFetch("/api/_restore", { method: "POST", body: JSON.stringify({ data: snap }) });
+  return !!(await r.json().catch(() => ({}))).restored;
+}
+// Unwraps a response that carries a newer copy of this browser's data, and keeps that copy.
+function unwrap(data) {
+  if (!data || data.__demoWrapped !== true) return data;
+  const cur = readSnap();
+  if (ownSession && (data.snapshot?.rev || 0) > (cur?.rev || 0)) { try { localStorage.setItem(SNAP_KEY, JSON.stringify(data.snapshot)); } catch {} }
+  return data.body;
+}
+export async function api(path, opts = {}, attempt = 0) {
+  if (restoring) await restoring.catch(() => {});
+  const res = await rawFetch(path, { ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
+  const rev = res.headers.get("x-db-rev");
+  if (rev !== null) {
+    hosted = true;
+    if (attempt < 6) {
+      const p = restoreIfBehind(Number(rev)); restoring = p;
+      const restored = await p.catch(() => false).finally(() => { if (restoring === p) restoring = null; });
+      // Retry when this server was behind (the copy may have gone to a different server, so try again).
+      if (restored || res.status === 409) return api(path, opts, attempt + 1);
+    }
+  }
+  const data = unwrap(await res.json().catch(() => ({})));
+  if (!res.ok) { const e = new Error(data?.error || `Request failed (${res.status})`); e.authUrl = data?.authUrl; e.fields = data?.fields; throw e; }
   return data;
 }
+// Opens a file (the approval pack PDF) after making sure the server has this browser's data.
+export async function openFile(url) {
+  const win = window.open("", "_blank");
+  try {
+    let res = await rawFetch(url, {});
+    for (let i = 0; i < 6 && res.status === 409; i++) { await restoreIfBehind(Number(res.headers.get("x-db-rev"))); res = await rawFetch(url, {}); }
+    if (!res.ok) throw new Error(unwrap(await res.json().catch(() => ({})))?.error || `Request failed (${res.status})`);
+    const href = URL.createObjectURL(await res.blob());
+    if (win) win.location.href = href; else location.href = href;
+  } catch (e) { if (win) win.close(); alertBox(e.message); }
+}
+function alertBox(msg) {
+  const t = document.createElement("div"); t.className = "toast"; t.textContent = msg; t.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:50";
+  document.body.appendChild(t); setTimeout(() => t.remove(), 5000);
+}
+// For plain links (PDF, shared vote and RSVP pages): carries the demo session so the right data is found.
+export const withSession = (url) => url + (url.includes("?") ? "&" : "?") + "s=" + encodeURIComponent(demoSession);
 export const inr = (n) => "₹" + Math.round(Number(n) || 0).toLocaleString("en-IN");
 export const when = (iso) => iso ? new Date(iso).toLocaleString("en-IN", { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }) : "-";
 export const time = (iso) => new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });

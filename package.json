@@ -6,7 +6,8 @@
     "test": "node --test test/*.test.js",
     "start": "node server.js",
     "live": "SWIGGY_MODE=live node server.js",
-    "test:e2e": "node test/e2e.mjs"
+    "test:e2e": "node test/e2e.mjs",
+    "test:hosted": "node test/hosted.mjs"
   },
   "keywords": [],
   "author": "",

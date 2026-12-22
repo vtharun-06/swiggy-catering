@@ -1,5 +1,11 @@
 // Committee app: create an event, compare quotes, vote, lock, manage, and wrap up.
-import { api, inr, when, time, esc, $, showError, statusBadge, renderHeader, dot, ratingChip, fssaiBadge } from "/common.js";
+import { api, inr, when, time, esc, $, showError, statusBadge, renderHeader, dot, ratingChip, fssaiBadge, withSession, openFile, isHostedDemo } from "/common.js";
+
+// Hosted demo: fetch the PDF through the app so the server has this browser's data first.
+document.addEventListener("click", (e) => {
+  const a = e.target.closest?.("#packLink");
+  if (a && isHostedDemo()) { e.preventDefault(); openFile(a.getAttribute("href")); }
+});
 
 const app = $("#app");
 let STATUS = {};
@@ -110,7 +116,7 @@ async function renderEvent(id) {
   const chosen = ev.quotes.find((q) => q.id === ev.chosenQuoteId);
   const locked = ["locked", "confirmed", "completed", "cancelled", "needs_rebook"].includes(ev.status);
   const tally = Object.fromEntries(ev.quotes.map((q) => [q.id, ev.votes.filter((v) => v.quoteId === q.id).length]));
-  const voteLink = `${location.origin}/vote.html?e=${ev.id}`;
+  const voteLink = withSession(`${location.origin}/vote.html?e=${ev.id}`);
 
   app.innerHTML = `
     <a href="#/" class="muted">← All events</a>
@@ -263,7 +269,7 @@ function lockSection(ev, q) {
 }
 
 function manageSection(ev, q) {
-  const rsvpLink = `${location.origin}/rsvp.html?e=${ev.id}`;
+  const rsvpLink = withSession(`${location.origin}/rsvp.html?e=${ev.id}`);
   const pending = ev.changes.filter((c) => c.status === "pending_restaurant");
   return `<section class="card"><h2>Before the event</h2>
     ${ev.status === "locked" ? `<div class="notice purple">Waiting for ${q.parts.map((p) => `${esc(p.restaurantName)} (${esc(ev.restaurantResponses?.[p.restaurantId]?.status)})`).join(", ")} to confirm. Restaurants reply within 4 hours or Swiggy moves to the next option.</div>` : `<div class="ok">Confirmed by every restaurant. Advance released (simulated).</div>`}
@@ -300,7 +306,7 @@ function afterSection(ev) {
 
 function packSection(ev) {
   return `<section class="card"><h2>Approval pack and next year</h2>
-    <div class="row"><a class="btn secondary" id="packLink" href="/api/events/${ev.id}/approval-pack.pdf" target="_blank">Download approval pack (PDF)</a>
+    <div class="row"><a class="btn secondary" id="packLink" href="${withSession(`/api/events/${ev.id}/approval-pack.pdf`)}" target="_blank">Download approval pack (PDF)</a>
       <span class="muted">3 quotes, chosen option, invoice summary, restaurant details, final headcount, sign-off lines.</span></div>
     ${ev.status === "completed" ? `<h3 style="margin-top:14px">Same as last year</h3><p class="muted">Start next year's event from this booking.</p>
       <div class="row"><input id="cloneDate" type="datetime-local"><input id="cloneCount" type="number" value="${ev.headcount}" style="width:100px"> people <button id="cloneBtn">Create from this event</button></div>` : ""}</section>`;
