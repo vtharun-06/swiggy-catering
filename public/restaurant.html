@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Swiggy Event Orders · Restaurant dashboard</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main id="app">
+  <div class="row" style="justify-content:space-between">
+    <div><h1>Event orders: restaurant dashboard</h1><p class="muted">In the full product this is a tab in the Swiggy partner app. Pick a restaurant to act as it.</p></div>
+    <div><label for="rest">Restaurant</label><select id="rest"></select></div>
+  </div>
+  <div class="tabs" id="tabs">
+    <button data-tab="inbox" class="active">Requests</button><button data-tab="calendar">Calendar</button><button data-tab="payments">Payments</button>
+    <button data-tab="feedback">Feedback</button><button data-tab="leads">Quiet-month leads</button><button data-tab="settings">Settings</button>
+  </div>
+  <div id="msg"></div>
+  <div id="view"></div>
+</main>
+<script type="module">
+import { api, inr, when, time, esc, $, showError, statusBadge, renderHeader } from "/common.js";
+await renderHeader("restaurant");
+let rid = null, tab = "inbox";
+const view = $("#view"), msg = $("#msg");
+const act = async (fn) => { msg.innerHTML = ""; try { await fn(); } catch (e) { showError(msg, e); } };
+
+const list = await api("/api/restaurants");
+$("#rest").innerHTML = list.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}${r.optedIn ? "" : " (not opted in)"}</option>`).join("");
+rid = new URLSearchParams(location.search).get("r") || list[0]?.id;
+if (rid) $("#rest").value = rid;
+$("#rest").onchange = () => { rid = $("#rest").value; render(); };
+document.querySelectorAll("#tabs button").forEach((b) => b.onclick = () => { tab = b.dataset.tab; document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("active", x === b)); render(); });
+render();
+
+async function render() {
+  msg.innerHTML = "";
+  if (!rid) { view.innerHTML = `<div class="card">No restaurants yet. Create an event first so restaurants appear here.</div>`; return; }
+  try { await ({ inbox, calendar, payments, feedback, leads, settings })[tab](); } catch (e) { showError(view, e); }
+}
+
+async function inbox() {
+  const items = await api(`/api/restaurants/${rid}/inbox`);
+  if (!items.length) { view.innerHTML = `<div class="card">No event requests yet.</div>`; return; }
+  view.innerHTML = items.map((e) => `<div class="card" data-event="${esc(e.eventId)}">
+    <div class="row" style="justify-content:space-between"><div><h2>${esc(e.name)} <span class="muted">${esc(e.eventId)}</span></h2>
+      <div class="muted">${when(e.eventTime)} · ${esc(e.venue || "")} · committee budget ${inr(e.budgetPerHead)} per head</div>${e.specialRequests ? `<div class="notice" data-special style="margin-top:6px"><b>Special requests:</b> ${esc(e.specialRequests)}</div>` : ""}</div>
+      <div>${statusBadge(e.status)} <span class="badge ${e.response === "accepted" ? "green" : e.response === "pending" ? "orange" : "red"}" data-response>${esc(e.response)}</span></div></div>
+    <div class="grid g2" style="margin-top:10px">
+      <div><h3>Your share</h3><div class="kv">
+        <div>People</div><div><b>${e.heads}</b> (${e.vegHeads} veg, ${e.nonVegHeads} non-veg; event has ${e.jain} Jain, ${e.vegan} vegan)</div>
+        <div>Veg plate</div><div>${esc(e.vegPlate.items.map((i) => i.name).join(" + "))} at ${inr(e.vegPlate.eventPrice)}</div>
+        ${e.nonVegPlate && e.nonVegHeads ? `<div>Non-veg plate</div><div>${esc(e.nonVegPlate.items.map((i) => i.name).join(" + "))} at ${inr(e.nonVegPlate.eventPrice)}</div>` : ""}
+        <div>Food value</div><div>${inr(e.food)}</div><div>Your payout (after 10%)</div><div><b>${inr(e.payout)}</b>, advance ${inr(e.advance)} on accepting</div>
+      </div></div>
+      <div><h3>Event card</h3><div class="kv">
+        <div>Ready by</div><div>${time(e.plan.readyBy)}</div><div>Eat by</div><div>${time(e.plan.eatBy)}</div>
+        <div>Waves</div><div>${e.plan.waves.map((w) => `${w.meals} by ${time(w.arriveBy)}`).join(" · ")}</div>
+        <div>Receiver</div><div>${esc(e.receiver?.name || "-")} · ${esc(e.receiver?.phone || "")}</div><div>Gate note</div><div>${esc(e.receiver?.gateNote || "-")}</div>
+        <div>Box labels</div><div>${e.labels.total ? `${e.labels.counts.veg} veg, ${e.labels.counts.nonveg} non-veg, ${e.labels.counts.jain} Jain, ${e.labels.counts.vegan} vegan${e.labels.allergies.length ? `; allergies: ${e.labels.allergies.map((a) => esc(a.name + " (" + a.allergy + ")")).join(", ")}` : ""}` : "No RSVPs yet"}</div>
+      </div></div></div>
+    ${e.pendingChanges.map((c) => `<div class="notice">Headcount change requested: ${c.from} → ${c.to} (more than ±10%). <button data-change="${c.id}" data-approve="1">Approve</button> <button class="secondary" data-change="${c.id}" data-approve="0">Reject</button></div>`).join("")}
+    ${e.response === "pending" && e.status === "locked" ? `<div class="row" style="margin-top:10px"><button data-respond="accept">Accept booking</button><button class="secondary" data-respond="decline">Decline</button><span class="muted">Reply by ${when(e.respondBy)} or the request moves to the next restaurant.</span></div>` : ""}
+    ${e.response === "accepted" && ["confirmed", "locked"].includes(e.status) ? `<div class="row" style="margin-top:10px"><button class="danger" data-cancel>Cancel booking</button><span class="muted">If you cancel, you pay the same charge a committee would, and Swiggy rebooks.</span></div>` : ""}
+    ${e.cancellation ? `<div class="error">Cancelled by ${esc(e.cancellation.by)}: charge ${inr(e.cancellation.charge)} (${esc(e.cancellation.label)}).</div>` : ""}
+  </div>`).join("");
+  view.querySelectorAll("[data-respond]").forEach((b) => b.onclick = () => act(async () => { await api(`/api/restaurants/${rid}/events/${b.closest("[data-event]").dataset.event}/respond`, { method: "POST", body: { action: b.dataset.respond } }); render(); }));
+  view.querySelectorAll("[data-cancel]").forEach((b) => b.onclick = () => act(async () => { if (!confirm("Cancel this booking? You pay the cancellation charge.")) return; await api(`/api/restaurants/${rid}/events/${b.closest("[data-event]").dataset.event}/cancel`, { method: "POST" }); render(); }));
+  view.querySelectorAll("[data-change]").forEach((b) => b.onclick = () => act(async () => { await api(`/api/restaurants/${rid}/events/${b.closest("[data-event]").dataset.event}/changes/${b.dataset.change}`, { method: "POST", body: { approve: b.dataset.approve === "1" } }); render(); }));
+}
+
+async function calendar() {
+  const c = await api(`/api/restaurants/${rid}/calendar`);
+  view.innerHTML = `<div class="card"><h2>Booked capacity</h2><p class="muted">Max ${c.maxPerDay} plates a day. Blocked dates: ${c.blockedDates.length ? c.blockedDates.join(", ") : "none"}.</p>
+    ${c.days.length ? `<table><tr><th>Date</th><th>Events</th><th class="num">Booked</th><th class="num">Free</th><th>Use</th></tr>${c.days.map((d) => `<tr><td>${esc(d.date)}</td><td>${d.events.map((e) => `${esc(e.name)} (${e.heads})`).join(", ")}</td><td class="num">${d.booked}</td><td class="num">${Math.max(0, c.maxPerDay - d.booked)}</td><td style="width:30%"><div class="progress"><div style="width:${Math.min(100, d.booked / c.maxPerDay * 100)}%"></div></div></td></tr>`).join("")}</table>` : "<p>No bookings yet.</p>"}</div>`;
+}
+
+async function payments() {
+  const p = await api(`/api/restaurants/${rid}/payments`);
+  view.innerHTML = `<div class="card"><h2>Payments <span class="demo-tag">simulated</span></h2>
+    <div class="grid g3"><div><div class="muted">Advances received</div><div class="price">${inr(p.totals.advance)}</div></div><div><div class="muted">Balances released</div><div class="price">${inr(p.totals.balance)}</div></div><div><div class="muted">Cancellation payouts (net)</div><div class="price">${inr(p.totals.cancellation)}</div></div></div>
+    <table style="margin-top:12px"><tr><th>Event</th><th>Date</th><th class="num">Food</th><th class="num">Commission 10%</th><th class="num">Payout</th><th class="num">Advance</th><th class="num">Balance</th><th class="num">Cancellation</th><th>Status</th></tr>
+    ${p.rows.map((r) => `<tr><td>${esc(r.name)}</td><td>${when(r.date)}</td><td class="num">${inr(r.food)}</td><td class="num">${inr(r.commission)}</td><td class="num">${inr(r.payout)}</td><td class="num">${inr(r.advance)}</td><td class="num">${inr(r.balance)}</td><td class="num">${inr(r.cancellation)}</td><td>${statusBadge(r.status)}</td></tr>`).join("")}</table>
+    <p class="muted">Advance: 50% of your payout when you accept. Balance: the day after the event. No automatic discounts on event orders.</p></div>`;
+}
+
+async function feedback() {
+  const f = await api(`/api/restaurants/${rid}/feedback`);
+  view.innerHTML = `<div class="card"><h2>Private feedback</h2><p class="muted">Only you and Swiggy see this. No public star ratings for event orders.</p>
+    ${f.length ? `<table><tr><th>Event</th><th class="num">Quantity</th><th class="num">Temperature</th><th class="num">Timing</th><th>Comment</th></tr>${f.map((x) => `<tr><td>${esc(x.name)}</td><td class="num">${x.quantity}/5</td><td class="num">${x.temperature}/5</td><td class="num">${x.timing}/5</td><td>${esc(x.comment)}</td></tr>`).join("")}</table>` : "<p>No feedback yet.</p>"}</div>`;
+}
+
+async function leads() {
+  const l = await api(`/api/restaurants/${rid}/leads`);
+  view.innerHTML = `<div class="card"><h2>Event demand near you</h2><p class="muted">Campus events by month. Open requests are events not yet booked. Use this to fill quiet months.</p>
+    ${l.length ? `<table><tr><th>Month</th><th class="num">Events</th><th class="num">People</th><th class="num">Not yet booked</th></tr>${l.map((m) => `<tr><td>${esc(m.month)}</td><td class="num">${m.events}</td><td class="num">${m.heads}</td><td class="num">${m.unbooked}</td></tr>`).join("")}</table>` : "<p>No events yet.</p>"}</div>`;
+}
+
+async function settings() {
+  const s = await api(`/api/restaurants/${rid}/settings`);
+  const f = (id, label, val, type = "number", extra = "") => `<div class="field"><label for="${id}">${label}</label><input id="${id}" type="${type}" value="${esc(val ?? "")}" ${extra}></div>`;
+  view.innerHTML = `<div class="card"><h2>Event order settings</h2><p class="muted">Set these once. Swiggy only sends requests that fit them.</p>
+    <label style="color:var(--dark)"><input type="checkbox" id="eventOrders" ${s.eventOrders !== false ? "checked" : ""}> Take event orders</label>
+    <div class="grid g3" style="margin-top:10px">
+      ${f("maxPerDay", "Max plates a day", s.maxPerDay)}${f("maxPerSlot", "Max plates per time slot", s.maxPerSlot)}${f("minHeadcount", "Minimum headcount", s.minHeadcount)}
+      ${f("noticeHours", "Notice needed (hours)", s.noticeHours)}${f("bigOrderThreshold", "A big order is more than (people)", s.bigOrderThreshold)}${f("bigOrderNoticeHours", "Notice for big orders (hours)", s.bigOrderNoticeHours)}
+      ${f("eventDiscountPct", "Event discount off menu price (%)", Math.round((s.eventDiscount ?? 0.15) * 100))}
+      ${f("priceClauseKg", "Price can change if chicken goes above (₹/kg, bookings over 14 days out)", s.priceClauseKg, "number", 'placeholder="optional"')}
+      ${f("blockedDates", "Blocked dates (YYYY-MM-DD, comma separated)", (s.blockedDates || []).join(", "), "text")}
+      <div class="field"><label for="deliveryMode">Delivery</label><select id="deliveryMode"><option value="swiggy" ${s.deliveryMode !== "own" ? "selected" : ""}>Swiggy riders in waves</option><option value="own" ${s.deliveryMode === "own" ? "selected" : ""}>Our own van</option></select></div>
+      <div class="field"><label for="packing">Packing</label><select id="packing"><option value="boxed" ${s.packing !== "trays" ? "selected" : ""}>Boxed meals</option><option value="trays" ${s.packing === "trays" ? "selected" : ""}>Bulk trays</option></select></div>
+    </div>
+    <div class="notice"><b>Rules for event orders</b><ul><li>Valid FSSAI number and GST registration on your Swiggy profile.</li><li>Food ready no more than 60 minutes before serving; hot food kept above 60°C and eaten within about 4 hours; sealed, labelled boxes.</li><li>Diet labels must match the RSVP counts.</li><li>All-in price; nothing added after the committee pays.</li><li>Reply to requests within 4 hours.</li><li>If you cancel, you pay the same charge a committee would.</li></ul></div>
+    <button id="save">Save settings</button></div>`;
+  $("#save").onclick = () => act(async () => {
+    const body = { eventOrders: $("#eventOrders").checked };
+    ["maxPerDay", "maxPerSlot", "minHeadcount", "noticeHours", "bigOrderThreshold", "bigOrderNoticeHours", "eventDiscountPct", "priceClauseKg", "blockedDates", "deliveryMode", "packing"].forEach((k) => body[k] = $("#" + k).value);
+    await api(`/api/restaurants/${rid}/settings`, { method: "PUT", body });
+    msg.innerHTML = `<div class="ok">Settings saved.</div>`;
+  });
+}
+</script>
+</body>
+</html>

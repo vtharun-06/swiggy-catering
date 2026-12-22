@@ -46,3 +46,8 @@ next-env.d.ts
 .eslintcache
 .turbo
 .swc
+
+# Swiggy Event Orders: local saved events and Swiggy sign-in tokens
+/data/
+/data-*/
+*.log
