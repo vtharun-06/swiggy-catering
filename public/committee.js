@@ -163,7 +163,7 @@ function partBody(p, ev) {
   const head = `<div class="row" style="gap:6px"><b>${esc(p.restaurantName)}</b> ${ratingChip(p.rating)} ${fssaiBadge(p.fssai)}${lastYear ? ' <span class="badge purple">Booked last year</span>' : ""}${saved ? ' <span class="badge orange" data-saved-mark>★ Saved</span>' : ""}${p.optedIn ? "" : ' <span class="demo-tag">not opted in yet</span>'}</div><div class="muted">${esc(p.area || "")}</div>`;
   let body;
   if (p.package) {
-    body = `<div><span class="tag-kind pkg">Package</span> <b>${esc(p.package.name)}</b> · ${inr(p.vegPlate.eventPrice)} per head</div>
+    body = `<div><span class="tag-kind pkgtag">Package</span> <b>${esc(p.package.name)}</b> · ${inr(p.vegPlate.eventPrice)} per head</div>
       ${p.package.slots.map((sl) => `<div class="muted" style="margin-top:4px">${esc(sl.slot)}</div>${sl.dishes.map((d) => `<div class="dish">${dot(d.isVeg)}${esc(d.name)}</div>`).join("")}`).join("")}
       <div class="muted">${p.heads} people${p.nonVegHeads ? ` (${p.vegHeads} veg plates, ${p.nonVegHeads} with the non-veg dishes)` : " · everyone gets the veg menu"}</div>`;
   } else if (p.custom) {

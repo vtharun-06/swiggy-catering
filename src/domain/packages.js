@@ -135,9 +135,14 @@ export function demoPackagesFor(menuItems) {
   if (!vegMains.length) return [];
   const avg = (l) => l.reduce((x, i) => x + i.price, 0) / (l.length || 1);
   const out = [];
-  const mainPool = [...nonVeg, ...vegMains].slice(0, 6);
+  // Mains are rice, biryani, meals and combos; sides are the other savoury veg dishes. A dish sits in one course only.
+  const mainRe = /biryani|meals|thali|rice|pulao|combo|mandi|noodles|parotta/i;
+  const vegMainDishes = vegMains.filter((i) => mainRe.test(i.name));
+  const sides = vegMains.filter((i) => !mainRe.test(i.name)).slice(0, 4);
+  const nvMains = nonVeg.filter((i) => mainRe.test(i.name));
+  const mainPool = [...(nvMains.length ? nvMains : nonVeg), ...(vegMainDishes.length ? vegMainDishes : vegMains.filter((i) => !sides.includes(i)))].slice(0, 6);
   const slots = [{ name: "Main", pick: 1, dishIds: mainPool.map((i) => i.id) }];
-  if (vegMains.length > 1) slots.push({ name: "Side", pick: 1, dishIds: vegMains.slice(0, 4).map((i) => i.id) });
+  if (sides.length && mainPool.length) slots.push({ name: "Side", pick: 1, dishIds: sides.map((i) => i.id) });
   if (desserts.length) slots.push({ name: "Dessert", pick: 1, dishIds: desserts.map((i) => i.id) });
   const classicPrice = Math.max(50, Math.round((avg(mainPool) + (desserts.length ? avg(desserts) : 0)) * 0.8 / 5) * 5);
   out.push({ id: "pkg_classic", name: "Fest Dinner Classic", pricePerHead: classicPrice, minHeadcount: 50, vegOnly: !nonVeg.length, slots });
