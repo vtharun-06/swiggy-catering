@@ -3,7 +3,8 @@
 <title>RSVP · Swiggy Event Orders</title><link rel="stylesheet" href="/app.css"></head>
 <body><main id="app" style="max-width:560px"></main>
 <script type="module">
-import { api, when, esc, $, showError } from "/common.js";
+import { api, when, esc, $, showError, renderHeader } from "/common.js";
+await renderHeader("rsvp");
 const id = new URLSearchParams(location.search).get("e");
 const app = $("#app");
 async function render(note) {

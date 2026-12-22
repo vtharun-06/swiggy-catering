@@ -55,6 +55,7 @@ export function parseBrief(text, now = new Date()) {
 
 // Builds the brief from the event form. Returns { brief, errors } where errors maps field id -> message.
 export const SPECIAL_REQUESTS_MAX = 500;
+export const CAMPUS_RULES_MAX = 300;
 export function briefFromForm(f = {}, now = new Date()) {
   const errors = {};
   const int = (v) => (v === "" || v == null ? null : Number(v));
@@ -62,6 +63,7 @@ export function briefFromForm(f = {}, now = new Date()) {
   const meal = String(f.meal || "");
   const venue = String(f.venue || "").trim();
   const special = String(f.specialRequests || "").trim();
+  const campusRules = String(f.campusRules || "").trim();
   const headcount = int(f.headcount), vegCount = int(f.vegCount), budget = int(f.budgetPerHead);
   const jain = int(f.jainCount) ?? 0, vegan = int(f.veganCount) ?? 0;
   const when = f.eventTime ? new Date(f.eventTime) : null;
@@ -80,13 +82,14 @@ export function briefFromForm(f = {}, now = new Date()) {
   if (!Number.isInteger(budget) || budget < 50 || budget > 2000) errors.budgetPerHead = "Budget must be a whole number of rupees from ₹50 to ₹2,000 per head.";
   if (!venue) errors.venue = "Enter the venue, e.g. Main Auditorium.";
   if (special.length > SPECIAL_REQUESTS_MAX) errors.specialRequests = `Keep special requests under ${SPECIAL_REQUESTS_MAX} characters.`;
+  if (campusRules.length > CAMPUS_RULES_MAX) errors.campusRules = `Keep campus rules under ${CAMPUS_RULES_MAX} characters.`;
 
   if (Object.keys(errors).length) return { brief: null, errors };
   return {
     errors: null,
     brief: {
       name, meal, headcount, vegCount, nonVegCount: headcount - vegCount, jainCount: jain, veganCount: vegan,
-      budgetPerHead: budget, eventTime: when.toISOString(), venue, specialRequests: special, missing: [], parsedBy: "form",
+      budgetPerHead: budget, eventTime: when.toISOString(), venue, specialRequests: special, campusRules, missing: [], parsedBy: "form",
     },
   };
 }

@@ -9,7 +9,9 @@ import { DEMO_SETTINGS, DEMO_RESTAURANTS } from "./src/swiggy/demo-data.js";
 import { createDb } from "./src/db.js";
 import { smartParseBrief } from "./src/ai.js";
 import { briefFromForm } from "./src/domain/brief.js";
-import { buildQuotes, DEFAULT_SETTINGS, flattenMenu } from "./src/domain/quotes.js";
+import { buildQuotes, DEFAULT_SETTINGS, flattenMenu, eligibility } from "./src/domain/quotes.js";
+import { validatePackage, validatePicks, packageFit, packagePreview, packageQuote, customQuote, demoPackagesFor } from "./src/domain/packages.js";
+import { normaliseIndianMobile } from "./src/domain/contact.js";
 import { checkHeadcountChange, cancellationCharge, priceLockInfo, deliveryPlan, CANCELLATION_SLABS, hoursUntil } from "./src/domain/rules.js";
 import { splitPayment, MCP_ORDER_CAP } from "./src/domain/money.js";
 import { approvalPackPdf } from "./src/pdf.js";
@@ -24,13 +26,28 @@ const MODE = !HOSTED && process.env.SWIGGY_MODE === "live" ? "live" : "demo";
 const DATA_DIR = process.env.DATA_DIR || (HOSTED ? "/tmp/event-orders-data" : path.join(here, "data"));
 const MAX_RESTAURANTS = 6; // keep lookups small: no bulk catalogue export
 const TRACK_MIN_INTERVAL_MS = 10000; // Swiggy: poll no faster than every 10 seconds
+const HOUR = 3600 * 1000;
+const REPLY_WINDOW_HOURS = 4; // restaurants reply to a locked booking within 4 hours
+const WINDOW_REMINDER_HOURS = 60; // remind the committee 12 hours before the 48-hour headcount window closes
+// Demo licence numbers: clearly marked, not real FSSAI numbers.
+const DEMO_FSSAI = { demo_r1: "DEMO-FSSAI-0001", demo_r2: "DEMO-FSSAI-0002", demo_r3: "DEMO-FSSAI-0003", demo_r4: "DEMO-FSSAI-0004", demo_r5: "DEMO-FSSAI-0005", demo_r6: "DEMO-FSSAI-0006" };
 
 export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {}) {
   const swiggy = createSwiggy({ mode, dataDir, redirectUrl: `http://localhost:${port}/oauth/callback` });
   const db = createDb(path.join(dataDir, `db-${mode}.json`));
+  db.data.notifications ||= [];
+  db.data.myRestaurants ||= [];
   if (mode === "demo") {
     for (const [id, s] of Object.entries(DEMO_SETTINGS)) {
-      if (!db.data.restaurants[id]) db.data.restaurants[id] = { id, name: DEMO_RESTAURANTS.find((r) => r.id === id)?.name, settings: { ...DEFAULT_SETTINGS, ...s } };
+      const r = DEMO_RESTAURANTS.find((x) => x.id === id);
+      if (!db.data.restaurants[id]) db.data.restaurants[id] = { id, name: r?.name, settings: { ...DEFAULT_SETTINGS, ...s } };
+      const rec = db.data.restaurants[id];
+      if (r) {
+        rec.info ||= { areaName: r.areaName, avgRating: r.avgRating };
+        rec.menuItems ||= flattenMenu({ categories: r.menu });
+        if (!rec.packages) rec.packages = s.eventOrders === false ? [] : demoPackagesFor(rec.menuItems);
+      }
+      rec.fssai ||= { number: DEMO_FSSAI[id], verified: true, demo: true };
     }
     db.save();
   }
@@ -56,6 +73,66 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
   };
   const chosenQuote = (ev) => ev.quotes.find((q) => q.id === ev.chosenQuoteId);
   const log = (ev, text) => { (ev.timeline ||= []).push({ at: new Date().toISOString(), text }); };
+  const rname = (rid) => db.data.restaurants[rid]?.name || rid;
+  // In-app notifications. "to" is "committee" or a restaurant id.
+  const notify = (to, eventId, text, kind = "info") => {
+    db.data.notifications.unshift({ id: crypto.randomUUID().slice(0, 8), to, eventId, text, kind, at: new Date().toISOString(), read: false });
+    if (db.data.notifications.length > 300) db.data.notifications.length = 300;
+  };
+  // Adds the restaurant's FSSAI status to every part of a quote.
+  const decorate = (q) => { q.parts.forEach((p) => { p.fssai = db.data.restaurants[p.restaurantId]?.fssai || null; }); return q; };
+  const OPEN_FOR_OPTIONS = ["quoted", "voting", "chosen", "no_quotes"];
+  const nextLabel = (ev) => ["Option A", "Option B", "Option C"].find((l) => !ev.quotes.some((q) => q.label === l)) || `Option ${ev.quotes.length + 1}`;
+  // Adds a package or custom option to the comparison (max 3), or replaces one.
+  function addOption(ev, q, replaceQuoteId) {
+    if (!OPEN_FOR_OPTIONS.includes(ev.status)) throw bad("Options can't change after the booking is locked.");
+    decorate(q);
+    q.id = db.nextId(q.kind === "package" ? "P" : "C");
+    if (replaceQuoteId) {
+      const i = ev.quotes.findIndex((x) => x.id === replaceQuoteId);
+      if (i < 0) throw bad("Pick which option to replace.");
+      const old = ev.quotes[i];
+      q.label = old.label; ev.quotes[i] = q;
+      ev.votes = ev.votes.filter((v) => v.quoteId !== old.id);
+      if (ev.chosenQuoteId === old.id) ev.chosenQuoteId = null;
+      log(ev, `${q.label} replaced with ${q.kind === "package" ? `package "${q.parts[0].package.name}"` : "a custom quote"} from ${q.parts[0].restaurantName}`);
+    } else {
+      if (ev.quotes.length >= 3) throw bad("You already have 3 options. Pick one to replace.");
+      q.label = nextLabel(ev); ev.quotes.push(q);
+      log(ev, `${q.label} added: ${q.kind === "package" ? `package "${q.parts[0].package.name}"` : "custom quote"} from ${q.parts[0].restaurantName}`);
+    }
+    if (!ev.chosenQuoteId) ev.status = ev.votes.length ? "voting" : "quoted";
+    return q;
+  }
+  const restaurantInfo = (rid) => { const rec = restaurantRecord(rid); return { id: rid, name: rec.name || rid, areaName: rec.info?.areaName, avgRating: rec.info?.avgRating }; };
+  const droppedIds = (ev) => Object.entries(ev.restaurantResponses || {}).filter(([, r]) => ["declined", "cancelled", "expired"].includes(r.status)).map(([id]) => id);
+  const backupsFor = (ev) => { const dropped = [...new Set([...droppedIds(ev), ...(ev.dropped || [])])]; return ev.quotes.filter((q) => q.id !== ev.chosenQuoteId && !q.parts.some((p) => dropped.includes(p.restaurantId))); };
+  // Reminders fire once each: 4 hours with no restaurant reply, and the 48-hour headcount window.
+  function runReminders(now = Date.now()) {
+    let changed = false;
+    for (const ev of Object.values(db.data.events)) {
+      ev.reminders ||= {};
+      if (ev.status === "locked" && ev.lockedAt) {
+        for (const [rid, r] of Object.entries(ev.restaurantResponses || {})) {
+          if (r.status === "pending" && !r.reminded && now - new Date(ev.lockedAt).getTime() >= REPLY_WINDOW_HOURS * HOUR) {
+            r.reminded = true; changed = true;
+            notify("committee", ev.id, `${rname(rid)} hasn't replied to ${ev.brief.name} in 4 hours. You can move to a backup restaurant.`, "warning");
+            notify(rid, ev.id, `Reply overdue: ${ev.brief.name} has waited more than 4 hours. Swiggy may move it to another restaurant.`, "warning");
+          }
+        }
+      }
+      if (["locked", "confirmed"].includes(ev.status) && !ev.reminders.window48 && ev.brief.eventTime) {
+        const h = hoursUntil(ev.brief.eventTime, new Date(now));
+        if (h > 0 && h <= WINDOW_REMINDER_HOURS) {
+          ev.reminders.window48 = true; changed = true;
+          notify("committee", ev.id, h > 48
+            ? `Free headcount changes for ${ev.brief.name} close in about ${Math.round(h - 48)} hours (48 hours before the event).`
+            : `Free headcount changes for ${ev.brief.name} have closed. Extra people now go as a same-day top-up.`, "warning");
+        }
+      }
+    }
+    if (changed) db.save();
+  }
   const bookedHeads = (restaurantId, day, exceptEventId) => Object.values(db.data.events)
     .filter((e) => e.id !== exceptEventId && ["locked", "confirmed"].includes(e.status) && e.brief.eventTime?.slice(0, 10) === day)
     .reduce((sum, e) => sum + (chosenQuote(e)?.parts.find((p) => p.restaurantId === restaurantId)?.heads || 0), 0);
@@ -82,14 +159,14 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
   // ---------- Event brief and quotes ----------
   app.post("/api/brief/parse", wrap(async (req, res) => res.json(await smartParseBrief(req.body.text || ""))));
 
-  async function findCandidates(brief, addressId) {
+  async function findCandidates(brief, addressId, exclude = []) {
     const queries = brief.nonVegCount > 0 ? ["biryani", "meals"] : ["veg meals", "meals"];
     const seen = new Map();
     for (const q of queries) {
       const r = await swiggy.call("search_restaurants", { addressId, query: q });
       for (const x of r.restaurants || []) {
         if (x.availabilityStatus && x.availabilityStatus !== "OPEN") continue; // only OPEN results
-        if (x.id && !seen.has(x.id)) seen.set(x.id, x);
+        if (x.id && !seen.has(x.id) && !exclude.includes(x.id)) seen.set(x.id, x);
       }
       if (seen.size >= MAX_RESTAURANTS) break;
     }
@@ -99,14 +176,21 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
     for (const r of list) {
       const menu = await swiggy.call("get_restaurant_menu", { restaurantId: r.id, addressId, page: 1, pageSize: 8 });
       const rec = restaurantRecord(r.id, r.name);
+      rec.info = { areaName: r.areaName, avgRating: r.avgRating };
+      rec.menuItems = flattenMenu(menu);
       candidates.push({ restaurant: r, menu, settings: rec.settings, bookedOnDay: day ? bookedHeads(r.id, day) : 0 });
     }
     return candidates;
   }
 
   async function quoteEvent(ev) {
-    const candidates = await findCandidates(ev.brief, ev.addressId);
-    const { quotes, excluded } = buildQuotes(ev.brief, candidates);
+    const candidates = await findCandidates(ev.brief, ev.addressId, ev.dropped || []);
+    const { quotes: auto, excluded } = buildQuotes(ev.brief, candidates);
+    // Keep package and custom options the committee added; fill the rest with auto quotes.
+    const kept = (ev.quotes || []).filter((q) => q.kind && !(ev.dropped || []).some((d) => q.parts.some((p) => p.restaurantId === d)));
+    const quotes = [...kept, ...auto.slice(0, Math.max(0, 3 - kept.length))];
+    const labels = ["Option A", "Option B", "Option C"];
+    quotes.forEach((q, i) => { decorate(q); q.label = labels[i]; if (!q.kind) q.id = "Q" + (i + 1); });
     ev.quotes = quotes; ev.excluded = excluded;
     ev.menuItems = Object.fromEntries(candidates.map((c) => [c.restaurant.id, flattenMenu(c.menu)]));
     ev.status = quotes.length ? "quoted" : "no_quotes";
@@ -128,17 +212,26 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
       templateOf: req.body.templateOf || null,
     };
     await quoteEvent(ev);
-    db.data.events[ev.id] = ev; db.save();
+    db.data.events[ev.id] = ev;
+    notify("committee", ev.id, ev.quotes.length ? `${ev.quotes.length} quotes ready for ${brief.name}.` : `No restaurant could quote for ${brief.name}.`, ev.quotes.length ? "info" : "warning");
+    db.save();
     res.json(ev);
   }));
   app.get("/api/events", wrap(async (req, res) => res.json(Object.values(db.data.events).sort((a, b) => b.createdAt.localeCompare(a.createdAt)))));
   app.get("/api/events/:id", wrap(async (req, res) => {
     const ev = getEvent(req.params.id);
-    res.json({ ...ev, priceLock: ev.brief.eventTime ? priceLockInfo(ev.brief.eventTime) : null, slabs: CANCELLATION_SLABS, plan: ev.brief.eventTime ? deliveryPlan(ev.brief.eventTime, ev.headcount) : null });
+    runReminders();
+    const pendingTooLong = ev.status === "locked" && ev.lockedAt && Date.now() - new Date(ev.lockedAt).getTime() >= REPLY_WINDOW_HOURS * HOUR && Object.values(ev.restaurantResponses || {}).some((r) => r.status === "pending");
+    res.json({
+      ...ev, priceLock: ev.brief.eventTime ? priceLockInfo(ev.brief.eventTime) : null, slabs: CANCELLATION_SLABS, plan: ev.brief.eventTime ? deliveryPlan(ev.brief.eventTime, ev.headcount) : null,
+      backups: ev.status === "needs_rebook" || pendingTooLong ? backupsFor(ev).map((q) => q.id) : [], pendingTooLong,
+      saved: db.data.myRestaurants.map((r) => r.restaurantId),
+    });
   }));
   app.post("/api/events/:id/requote", wrap(async (req, res) => {
     const ev = getEvent(req.params.id);
-    if (["locked", "confirmed", "completed"].includes(ev.status)) throw bad("Booking is already locked.");
+    if (["locked", "confirmed", "completed", "cancelled"].includes(ev.status)) throw bad("Booking is already locked.");
+    if (ev.status === "needs_rebook") { ev.dropped = [...new Set([...(ev.dropped || []), ...droppedIds(ev)])]; ev.payment = null; ev.restaurantResponses = null; }
     await quoteEvent(ev); ev.votes = []; ev.chosenQuoteId = null; db.save(); res.json(ev);
   }));
 
@@ -148,10 +241,12 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
     const name = String(req.body.name || "").trim();
     if (!name) throw bad("Enter your name to vote.");
     if (!ev.quotes.some((q) => q.id === req.body.quoteId)) throw bad("Pick one of the options.");
-    if (!["quoted", "voting"].includes(ev.status)) throw bad("Voting is closed.");
+    if (!["quoted", "voting", "chosen"].includes(ev.status)) throw bad("Voting is closed.");
     ev.votes = ev.votes.filter((v) => v.name.toLowerCase() !== name.toLowerCase());
     ev.votes.push({ name, quoteId: req.body.quoteId, at: new Date().toISOString() });
-    ev.status = "voting"; db.save();
+    if (!ev.chosenQuoteId) ev.status = "voting";
+    notify("committee", ev.id, `${name} voted for ${ev.quotes.find((q) => q.id === req.body.quoteId).label} on ${ev.brief.name}.`);
+    db.save();
     res.json({ tally: tally(ev), votes: ev.votes.length });
   }));
   const tally = (ev) => Object.fromEntries(ev.quotes.map((q) => [q.id, ev.votes.filter((v) => v.quoteId === q.id).length]));
@@ -174,13 +269,16 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
     if (!q) throw bad("Choose an option first.");
     if (ev.status !== "chosen") throw bad("This booking cannot be locked now.");
     if (!req.body.acceptTerms) throw bad("Please accept the headcount and cancellation rules.");
-    if (!req.body.receiverName || !req.body.receiverPhone) throw bad("Add the name and phone of the person receiving the food.");
-    ev.receiver = { name: req.body.receiverName, phone: req.body.receiverPhone, gateNote: req.body.gateNote || "" };
+    if (!String(req.body.receiverName || "").trim() || !req.body.receiverPhone) throw bad("Add the name and phone of the person receiving the food.");
+    const rcvPhone = normaliseIndianMobile(req.body.receiverPhone);
+    if (!rcvPhone) throw bad("Enter the receiver's 10-digit Indian mobile number.");
+    ev.receiver = { name: String(req.body.receiverName).trim().slice(0, 60), phone: rcvPhone, gateNote: String(req.body.gateNote || "").slice(0, 200) };
     ev.lockedAt = new Date().toISOString(); ev.lockedHeadcount = ev.headcount;
     ev.payment = { ...splitPayment(q.foodTotal), paidByCommittee: q.total, method: "Simulated (prototype)", status: "paid" };
     ev.restaurantResponses = Object.fromEntries(q.parts.map((p) => [p.restaurantId, { status: "pending", at: ev.lockedAt }]));
     ev.status = "locked";
     log(ev, `Booking locked. Committee paid ${q.total} (simulated). Waiting for restaurant confirmation.`);
+    q.parts.forEach((p) => notify(p.restaurantId, ev.id, `New event booking: ${ev.brief.name}, ${p.heads} people. Reply within 4 hours.`, "action"));
     db.save(); res.json(ev);
   }));
 
@@ -192,7 +290,9 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
     const check = checkHeadcountChange(ev.lockedHeadcount, n, ev.brief.eventTime);
     if (!check.ok && check.needsRestaurantApproval) {
       const change = { id: crypto.randomUUID().slice(0, 8), from: ev.headcount, to: n, status: "pending_restaurant", at: new Date().toISOString() };
-      ev.changes.push(change); log(ev, `Asked restaurant to approve headcount ${ev.headcount} → ${n}`); db.save();
+      ev.changes.push(change); log(ev, `Asked restaurant to approve headcount ${ev.headcount} → ${n}`);
+      chosenQuote(ev).parts.forEach((p) => notify(p.restaurantId, ev.id, `${ev.brief.name}: committee asks to change headcount ${ev.headcount} → ${n}. Approve or reject.`, "action"));
+      db.save();
       return res.json({ ok: false, pending: true, change, reason: check.reason });
     }
     if (!check.ok) throw bad(check.reason);
@@ -239,6 +339,7 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
     const c = cancellationCharge(ev.brief.eventTime, ev.payment.foodTotal);
     ev.cancellation = { by: "committee", ...c, refund: ev.payment.paidByCommittee - c.charge, at: new Date().toISOString() };
     ev.status = "cancelled"; log(ev, `Committee cancelled: charge ${c.charge} (${c.label}), refund ${ev.cancellation.refund}`);
+    chosenQuote(ev).parts.forEach((p) => notify(p.restaurantId, ev.id, `${ev.brief.name} was cancelled by the committee. Cancellation charge: ₹${c.charge} (${c.label}).`, "warning"));
     db.save(); res.json(ev);
   }));
 
@@ -354,6 +455,7 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
     ev.status = "completed";
     ev.payment.balanceReleasedAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
     log(ev, "Event delivered. Balance released to restaurant the next day. Private feedback sent.");
+    chosenQuote(ev).parts.forEach((p) => notify(p.restaurantId, ev.id, `${ev.brief.name} delivered. Private feedback received; balance released tomorrow.`));
     db.save(); res.json(ev);
   }));
   app.post("/api/events/:id/clone", wrap(async (req, res) => {
@@ -363,8 +465,21 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
     const brief = { ...src.brief, eventTime: new Date(eventTime).toISOString(), headcount: Number(req.body.headcount) || src.brief.headcount, missing: [] };
     const scale = brief.headcount / src.brief.headcount;
     brief.vegCount = Math.round(src.brief.vegCount * scale); brief.nonVegCount = brief.headcount - brief.vegCount;
-    const ev = { id: db.nextId("EV"), createdAt: new Date().toISOString(), rawBrief: `Same as ${src.brief.name} (${src.id})`, brief, addressId: src.addressId, headcount: brief.headcount, votes: [], rsvps: [], orders: [], changes: [], status: "draft", templateOf: src.id };
+    const srcQ = chosenQuote(src);
+    const ev = { id: db.nextId("EV"), createdAt: new Date().toISOString(), rawBrief: `Same as ${src.brief.name} (${src.id})`, brief, addressId: src.addressId, headcount: brief.headcount, votes: [], rsvps: [], orders: [], changes: [], status: "draft", templateOf: src.id, lastYearRestaurants: srcQ ? srcQ.parts.map((p) => p.restaurantId) : [] };
     await quoteEvent(ev);
+    // Carry last year's package and dishes forward when the restaurant still offers it.
+    const lastPkg = srcQ?.kind === "package" ? srcQ.parts[0] : null;
+    if (lastPkg) {
+      const rec = restaurantRecord(lastPkg.restaurantId);
+      const pkg = (rec.packages || []).find((x) => x.id === lastPkg.package.id);
+      const picks = pkg && validatePicks(pkg, lastPkg.package.picks || {});
+      if (pkg && packageFit(brief, pkg, rec.settings).ok && !picks.errors) {
+        const q = packageQuote(brief, restaurantInfo(lastPkg.restaurantId), rec.settings, pkg, picks.chosen);
+        addOption(ev, q, ev.quotes.length >= 3 ? ev.quotes[ev.quotes.length - 1].id : null);
+        log(ev, `Last year's package "${pkg.name}" from ${rec.name} carried forward.`);
+      } else log(ev, `Last year's package from ${rname(lastPkg.restaurantId)} isn't available for this date or size.`);
+    }
     db.data.events[ev.id] = ev; db.save(); res.json(ev);
   }));
 
@@ -399,7 +514,8 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
     const part = chosenQuote(e).parts.find((p) => p.restaurantId === rid);
     const plan = deliveryPlan(e.brief.eventTime, part.heads);
     return {
-      eventId: e.id, name: e.brief.name, eventTime: e.brief.eventTime, venue: e.brief.venue, specialRequests: e.brief.specialRequests || "", status: e.status, response: e.restaurantResponses?.[rid]?.status,
+      eventId: e.id, name: e.brief.name, eventTime: e.brief.eventTime, venue: e.brief.venue, specialRequests: e.brief.specialRequests || "", campusRules: e.brief.campusRules || "", status: e.status, response: e.restaurantResponses?.[rid]?.status,
+      packageName: part.package?.name || null, packageSlots: part.package?.slots || null, customMenu: part.custom?.menu || null,
       heads: part.heads, vegHeads: part.vegHeads, nonVegHeads: part.nonVegHeads, jain: e.brief.jainCount, vegan: e.brief.veganCount,
       vegPlate: part.vegPlate, nonVegPlate: part.nonVegPlate, food: part.food, payout: Math.round(part.food * 0.9),
       advance: Math.round(part.food * 0.9 * 0.5), receiver: e.receiver, plan, budgetPerHead: e.brief.budgetPerHead,
@@ -415,11 +531,14 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
     if (req.body.action === "accept") {
       r.status = "accepted"; r.at = new Date().toISOString();
       log(ev, `${restaurantRecord(rid).name || rid} accepted. Advance released (simulated).`);
-      if (Object.values(ev.restaurantResponses).every((x) => x.status === "accepted")) { ev.status = "confirmed"; log(ev, "All restaurants confirmed."); }
+      notify("committee", ev.id, `${rname(rid)} accepted ${ev.brief.name}.`, "success");
+      if (Object.values(ev.restaurantResponses).every((x) => x.status === "accepted")) { ev.status = "confirmed"; log(ev, "All restaurants confirmed."); notify("committee", ev.id, `${ev.brief.name} is confirmed by every restaurant.`, "success"); }
     } else if (req.body.action === "decline") {
       r.status = "declined"; ev.status = "needs_rebook"; ev.chosenQuoteId = ev.chosenQuoteId; // keep for history
       ev.refund = { amount: ev.payment.paidByCommittee, reason: "Restaurant declined within its 4-hour window" };
       log(ev, `${restaurantRecord(rid).name || rid} declined. Full refund (simulated). Committee picks another option.`);
+      const b = backupsFor(ev);
+      notify("committee", ev.id, `${rname(rid)} declined ${ev.brief.name}. Full refund. ${b.length ? `Backup ready: ${b[0].label} (${b[0].parts.map((p) => p.restaurantName).join(" + ")}).` : "Get fresh quotes to find a backup."}`, "warning");
     } else throw bad("Action must be accept or decline.");
     db.save(); res.json(viewFor(ev, rid));
   }));
@@ -432,23 +551,27 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
     ev.cancellation = { by: "restaurant", restaurantId: rid, ...c, refund: ev.payment.paidByCommittee, at: new Date().toISOString() };
     ev.status = "needs_rebook";
     log(ev, `Restaurant cancelled: it pays ${c.charge} (${c.label}). Committee refunded in full; Swiggy rebooks.`);
+    const b = backupsFor(ev);
+    notify("committee", ev.id, `${rname(rid)} cancelled ${ev.brief.name}. Full refund. ${b.length ? `Backup ready: ${b[0].label} (${b[0].parts.map((p) => p.restaurantName).join(" + ")}).` : "Get fresh quotes to find a backup."}`, "warning");
     db.save(); res.json(ev.cancellation);
   }));
   app.post("/api/restaurants/:rid/events/:eid/changes/:cid", wrap(async (req, res) => {
     const ev = getEvent(req.params.eid);
     const ch = ev.changes.find((c) => c.id === req.params.cid && c.status === "pending_restaurant");
     if (!ch) throw bad("No pending change.");
-    if (req.body.approve) { ch.status = "approved"; applyHeadcount(ev, ch.to, "approved by restaurant"); }
-    else { ch.status = "rejected"; log(ev, `Restaurant rejected headcount change to ${ch.to}`); }
+    if (req.body.approve) { ch.status = "approved"; applyHeadcount(ev, ch.to, "approved by restaurant"); notify("committee", ev.id, `${rname(req.params.rid)} approved headcount ${ch.to} for ${ev.brief.name}.`, "success"); }
+    else { ch.status = "rejected"; log(ev, `Restaurant rejected headcount change to ${ch.to}`); notify("committee", ev.id, `${rname(req.params.rid)} rejected headcount ${ch.to} for ${ev.brief.name}.`, "warning"); }
     db.save(); res.json(ch);
   }));
   app.post("/api/events/:id/rebook", wrap(async (req, res) => {
     const ev = getEvent(req.params.id);
     if (ev.status !== "needs_rebook") throw bad("Nothing to rebook.");
-    const dropped = Object.entries(ev.restaurantResponses).filter(([, r]) => ["declined", "cancelled"].includes(r.status)).map(([id]) => id);
-    const alt = ev.quotes.find((q) => q.id !== ev.chosenQuoteId && !q.parts.some((p) => dropped.includes(p.restaurantId)));
-    if (!alt) throw bad("No other option left. Create the event again for fresh quotes.");
-    ev.chosenQuoteId = alt.id; ev.status = "chosen"; ev.payment = null; ev.restaurantResponses = null;
+    const backups = backupsFor(ev);
+    const alt = req.body?.quoteId ? backups.find((q) => q.id === req.body.quoteId) : backups[0];
+    if (req.body?.quoteId && !alt) throw bad("That option isn't available as a backup.");
+    if (!alt) throw bad("No backup option left. Use Get fresh quotes to find another restaurant.");
+    ev.dropped = [...new Set([...(ev.dropped || []), ...droppedIds(ev)])];
+    ev.chosenQuoteId = alt.id; ev.status = "chosen"; ev.payment = null; ev.restaurantResponses = null; ev.cancellation = null; ev.refund = null;
     log(ev, `Rebooked on ${alt.label}. Lock it to confirm.`); db.save(); res.json(ev);
   }));
   app.get("/api/restaurants/:rid/calendar", wrap(async (req, res) => {
@@ -483,7 +606,198 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT } = {})
     res.json(Object.values(months).sort((a, b) => a.month.localeCompare(b.month)));
   }));
 
-  return { app, swiggy, db };
+  // Committee moves on when a restaurant hasn't replied within 4 hours.
+  app.post("/api/events/:id/release-noreply", wrap(async (req, res) => {
+    const ev = getEvent(req.params.id);
+    if (ev.status !== "locked" || !ev.lockedAt || Date.now() - new Date(ev.lockedAt).getTime() < REPLY_WINDOW_HOURS * HOUR) throw bad("Restaurants still have time to reply (4 hours from locking).");
+    const late = Object.entries(ev.restaurantResponses || {}).filter(([, r]) => r.status === "pending");
+    if (!late.length) throw bad("Every restaurant has replied.");
+    late.forEach(([rid, r]) => { r.status = "expired"; notify(rid, ev.id, `${ev.brief.name} moved to another restaurant: no reply within 4 hours.`, "warning"); });
+    ev.status = "needs_rebook";
+    ev.refund = { amount: ev.payment.paidByCommittee, reason: "No restaurant reply within 4 hours" };
+    log(ev, `No reply from ${late.map(([rid]) => rname(rid)).join(", ")} within 4 hours. Full refund (simulated); committee picks a backup.`);
+    db.save(); res.json(ev);
+  }));
+
+  // ---------- Notifications ----------
+  const audience = (q) => (q.to === "committee" || db.data.restaurants[q.to] ? q.to : null);
+  app.get("/api/notifications", wrap(async (req, res) => {
+    const to = audience(req.query); if (!to) throw bad("Say who the notifications are for.");
+    runReminders();
+    const mine = db.data.notifications.filter((n) => n.to === to);
+    res.json({ unread: mine.filter((n) => !n.read).length, items: mine.slice(0, 30) });
+  }));
+  app.post("/api/notifications/:nid/read", wrap(async (req, res) => {
+    const n = db.data.notifications.find((x) => x.id === req.params.nid); if (!n) throw bad("Notification not found", 404);
+    n.read = true; db.save(); res.json(n);
+  }));
+  app.post("/api/notifications/read-all", wrap(async (req, res) => {
+    const to = audience(req.body || {}); if (!to) throw bad("Say who the notifications are for.");
+    let count = 0; db.data.notifications.forEach((n) => { if (n.to === to && !n.read) { n.read = true; count++; } });
+    db.save(); res.json({ marked: count });
+  }));
+
+  // ---------- Event packages (restaurant side) ----------
+  app.get("/api/restaurants/:rid/menu", wrap(async (req, res) => res.json({ items: restaurantRecord(req.params.rid).menuItems || [] })));
+  app.get("/api/restaurants/:rid/packages", wrap(async (req, res) => { const rec = restaurantRecord(req.params.rid); res.json({ packages: rec.packages || [], fssai: rec.fssai || null }); }));
+  app.post("/api/restaurants/:rid/packages", wrap(async (req, res) => {
+    const rec = restaurantRecord(req.params.rid);
+    if (!rec.menuItems?.length) throw bad("Your menu isn't loaded yet. It appears after Swiggy shows you to a committee.");
+    const { pkg, errors } = validatePackage(req.body || {}, rec.menuItems);
+    if (errors) throw Object.assign(bad(errors[0]), { fields: { list: errors } });
+    rec.packages ||= [];
+    const i = req.body.id ? rec.packages.findIndex((x) => x.id === req.body.id) : -1;
+    if (req.body.id && i < 0) throw bad("Package not found", 404);
+    if (i < 0 && rec.packages.length >= 10) throw bad("You can offer up to 10 packages.");
+    if (rec.packages.some((x, j) => j !== i && x.name.toLowerCase() === pkg.name.toLowerCase())) throw bad("You already have a package with this name.");
+    pkg.id = i >= 0 ? rec.packages[i].id : `pkg_${crypto.randomUUID().slice(0, 6)}`;
+    if (i >= 0) rec.packages[i] = pkg; else rec.packages.push(pkg);
+    db.save(); res.json(pkg);
+  }));
+  app.delete("/api/restaurants/:rid/packages/:pid", wrap(async (req, res) => {
+    const rec = restaurantRecord(req.params.rid);
+    const before = (rec.packages || []).length;
+    rec.packages = (rec.packages || []).filter((x) => x.id !== req.params.pid);
+    if (rec.packages.length === before) throw bad("Package not found", 404);
+    db.save(); res.json({ ok: true });
+  }));
+
+  // ---------- Build your own package (committee side) ----------
+  app.get("/api/events/:id/packages", wrap(async (req, res) => {
+    const ev = getEvent(req.params.id);
+    const out = [];
+    for (const rid of Object.keys(ev.menuItems || {})) {
+      if ((ev.dropped || []).includes(rid)) continue;
+      const rec = restaurantRecord(rid);
+      for (const pkg of rec.packages || []) {
+        const fit = packageFit(ev.brief, pkg, rec.settings);
+        out.push({ restaurantId: rid, restaurantName: rec.name, rating: rec.info?.avgRating ?? null, area: rec.info?.areaName || "", fssai: rec.fssai || null, package: pkg, fit, preview: packagePreview(ev.brief, pkg) });
+      }
+    }
+    out.sort((a, b) => (b.fit.ok - a.fit.ok) || a.preview.allInPerHead - b.preview.allInPerHead);
+    res.json(out);
+  }));
+  app.post("/api/events/:id/package-option", wrap(async (req, res) => {
+    const ev = getEvent(req.params.id);
+    if (!OPEN_FOR_OPTIONS.includes(ev.status)) throw bad("Options can't change after the booking is locked.");
+    const { restaurantId, packageId, picks, replaceQuoteId } = req.body || {};
+    if (!ev.menuItems?.[restaurantId] || (ev.dropped || []).includes(restaurantId)) throw bad("This restaurant isn't available for this event.");
+    const rec = restaurantRecord(restaurantId);
+    const pkg = (rec.packages || []).find((x) => x.id === packageId);
+    if (!pkg) throw bad("Package not found", 404);
+    const fit = packageFit(ev.brief, pkg, rec.settings);
+    if (!fit.ok) throw bad(`This package can't be booked for your event: ${fit.reasons.join(", ")}.`);
+    const v = validatePicks(pkg, picks || {});
+    if (v.errors) throw bad(v.errors[0]);
+    if (ev.quotes.some((q) => q.kind === "package" && q.id !== replaceQuoteId && q.parts[0].restaurantId === restaurantId && q.parts[0].package.id === pkg.id && JSON.stringify(q.parts[0].package.picks) === JSON.stringify(Object.fromEntries(v.chosen.map((c, i) => [i, c.dishes.map((d) => d.id)]))))) throw bad("This exact package is already one of your options.");
+    const q = addOption(ev, packageQuote(ev.brief, restaurantInfo(restaurantId), rec.settings, pkg, v.chosen), replaceQuoteId);
+    db.save(); res.json(q);
+  }));
+
+  // ---------- Custom quote requests and call requests ----------
+  const openRestaurants = (ev) => Object.keys(ev.menuItems || {}).filter((rid) => !(ev.dropped || []).includes(rid) && eligibility(ev.brief, restaurantRecord(rid).settings).ok);
+  app.get("/api/events/:id/restaurants", wrap(async (req, res) => {
+    const ev = getEvent(req.params.id);
+    res.json(openRestaurants(ev).map((rid) => ({ id: rid, name: rname(rid), fssai: restaurantRecord(rid).fssai || null, rating: restaurantRecord(rid).info?.avgRating ?? null })));
+  }));
+  app.post("/api/events/:id/custom-requests", wrap(async (req, res) => {
+    const ev = getEvent(req.params.id);
+    if (!OPEN_FOR_OPTIONS.includes(ev.status)) throw bad("Custom quotes can be asked for before the booking is locked.");
+    const rid = req.body?.restaurantId; const message = String(req.body?.message || "").trim();
+    if (!openRestaurants(ev).includes(rid)) throw bad("Pick a restaurant that can take this event.");
+    if (message.length < 10) throw bad("Describe what you need in at least 10 characters, e.g. dishes, spice level, serving style.");
+    if (message.length > 500) throw bad("Keep the request under 500 characters.");
+    ev.customRequests ||= [];
+    if (ev.customRequests.some((r) => r.restaurantId === rid && r.status === "pending")) throw bad("You already have a pending request with this restaurant.");
+    const r = { id: crypto.randomUUID().slice(0, 6), restaurantId: rid, restaurantName: rname(rid), message, status: "pending", at: new Date().toISOString() };
+    ev.customRequests.push(r);
+    log(ev, `Custom quote asked from ${r.restaurantName}`);
+    notify(rid, ev.id, `Custom quote request for ${ev.brief.name} (${ev.headcount} people): "${message.slice(0, 80)}"`, "action");
+    db.save(); res.json(r);
+  }));
+  app.post("/api/events/:id/custom-requests/:reqId/add", wrap(async (req, res) => {
+    const ev = getEvent(req.params.id);
+    const r = (ev.customRequests || []).find((x) => x.id === req.params.reqId);
+    if (!r || r.status !== "replied") throw bad("This custom quote isn't ready to add.");
+    const q = addOption(ev, structuredClone(r.quote), req.body?.replaceQuoteId);
+    r.status = "added"; r.quoteId = q.id;
+    db.save(); res.json(q);
+  }));
+  app.post("/api/events/:id/call-request", wrap(async (req, res) => {
+    const ev = getEvent(req.params.id);
+    const rid = req.body?.restaurantId;
+    if (!ev.menuItems?.[rid] && !chosenQuote(ev)?.parts.some((p) => p.restaurantId === rid)) throw bad("Pick a restaurant from this event.");
+    const name = String(req.body?.name || "").trim();
+    if (!name) throw bad("Enter your name so the restaurant knows who to ask for.");
+    const phone = normaliseIndianMobile(req.body?.phone);
+    if (!phone) throw bad("Enter a 10-digit Indian mobile number (starting 6, 7, 8 or 9).");
+    const topic = String(req.body?.topic || "").trim().slice(0, 200);
+    ev.callRequests ||= [];
+    const c = { id: crypto.randomUUID().slice(0, 6), restaurantId: rid, name: name.slice(0, 60), phone, topic, status: "open", at: new Date().toISOString() };
+    ev.callRequests.push(c);
+    log(ev, `Call requested from ${rname(rid)}`);
+    notify(rid, ev.id, `${c.name} asked for a call about ${ev.brief.name}: ${phone}${topic ? ` (${topic})` : ""}`, "action");
+    db.save(); res.json(c);
+  }));
+  app.get("/api/restaurants/:rid/requests", wrap(async (req, res) => {
+    const rid = req.params.rid;
+    const out = [];
+    for (const e of Object.values(db.data.events)) {
+      const base = { eventId: e.id, name: e.brief.name, eventTime: e.brief.eventTime, headcount: e.headcount, vegCount: e.brief.vegCount, budgetPerHead: e.brief.budgetPerHead, venue: e.brief.venue, campusRules: e.brief.campusRules || "", status: e.status };
+      (e.customRequests || []).filter((r) => r.restaurantId === rid).forEach((r) => out.push({ ...base, type: "custom", request: r }));
+      (e.callRequests || []).filter((c) => c.restaurantId === rid).forEach((c) => out.push({ ...base, type: "call", request: c }));
+    }
+    res.json(out.sort((a, b) => b.request.at.localeCompare(a.request.at)));
+  }));
+  app.post("/api/restaurants/:rid/requests/:eid/:reqId", wrap(async (req, res) => {
+    const rid = req.params.rid; const ev = getEvent(req.params.eid);
+    const r = (ev.customRequests || []).find((x) => x.id === req.params.reqId && x.restaurantId === rid);
+    if (!r || r.status !== "pending") throw bad("Nothing to reply to.");
+    if (!OPEN_FOR_OPTIONS.includes(ev.status)) throw bad("The committee has already locked its booking.");
+    if (req.body?.action === "decline") {
+      r.status = "declined"; r.reply = { note: String(req.body.note || "").slice(0, 200) };
+      notify("committee", ev.id, `${rname(rid)} can't do the custom quote for ${ev.brief.name}.${r.reply.note ? ` "${r.reply.note}"` : ""}`, "warning");
+    } else if (req.body?.action === "reply") {
+      const price = Number(req.body.pricePerHead);
+      if (!Number.isInteger(price) || price < 50 || price > 2000) throw bad("Price per head must be a whole number from ₹50 to ₹2,000.");
+      const menu = String(req.body.menu || "").trim();
+      if (!menu) throw bad("List the dishes in your offer.");
+      const reply = { pricePerHead: price, menu: menu.slice(0, 600), note: String(req.body.note || "").slice(0, 200) };
+      r.reply = reply; r.status = "replied";
+      r.quote = decorate(customQuote(ev.brief, restaurantInfo(rid), restaurantRecord(rid).settings, reply));
+      notify("committee", ev.id, `${rname(rid)} sent a custom quote for ${ev.brief.name}: ₹${r.quote.allInPerHead} per head all-in. Add it as an option.`, "success");
+    } else throw bad("Action must be reply or decline.");
+    log(ev, `${rname(rid)} ${r.status === "replied" ? "replied to" : "declined"} the custom quote request`);
+    db.save(); res.json(r);
+  }));
+  app.post("/api/restaurants/:rid/calls/:eid/:cid/done", wrap(async (req, res) => {
+    const ev = getEvent(req.params.eid);
+    const c = (ev.callRequests || []).find((x) => x.id === req.params.cid && x.restaurantId === req.params.rid);
+    if (!c) throw bad("Call request not found", 404);
+    c.status = "done"; db.save(); res.json(c);
+  }));
+
+  // ---------- My restaurants (saved by the committee, carried into next year) ----------
+  app.get("/api/my-restaurants", wrap(async (req, res) => res.json(db.data.myRestaurants.map((r) => ({ ...r, name: rname(r.restaurantId), fssai: db.data.restaurants[r.restaurantId]?.fssai || null })))));
+  app.post("/api/my-restaurants", wrap(async (req, res) => {
+    const rid = req.body?.restaurantId;
+    if (!db.data.restaurants[rid]) throw bad("Unknown restaurant.");
+    let phone = null;
+    if (req.body.phone) { phone = normaliseIndianMobile(req.body.phone); if (!phone) throw bad("Enter a 10-digit Indian mobile number, or leave the phone empty."); }
+    const note = String(req.body.note || "").trim().slice(0, 120);
+    const existing = db.data.myRestaurants.find((r) => r.restaurantId === rid);
+    if (existing) { if (phone) existing.phone = phone; if (note) existing.note = note; }
+    else db.data.myRestaurants.push({ restaurantId: rid, phone, note, savedAt: new Date().toISOString() });
+    db.save(); res.json(db.data.myRestaurants.find((r) => r.restaurantId === rid));
+  }));
+  app.delete("/api/my-restaurants/:rid", wrap(async (req, res) => {
+    const before = db.data.myRestaurants.length;
+    db.data.myRestaurants = db.data.myRestaurants.filter((r) => r.restaurantId !== req.params.rid);
+    if (db.data.myRestaurants.length === before) throw bad("Not in your saved restaurants.", 404);
+    db.save(); res.json({ ok: true });
+  }));
+
+  return { app, swiggy, db, runReminders };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

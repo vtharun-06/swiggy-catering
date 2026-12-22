@@ -14,7 +14,7 @@ try { ({ chromium } = require("playwright")); } catch { ({ chromium } = require(
 const PORT = 3211;
 const B = `http://localhost:${PORT}`;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "eo-e2e-"));
-const { app } = createApp({ mode: "demo", dataDir, port: PORT });
+const { app, db } = createApp({ mode: "demo", dataDir, port: PORT });
 const server = app.listen(PORT);
 const results = [];
 const step = async (name, fn) => {
@@ -293,11 +293,16 @@ await step("Restaurant declines: committee refunded and rebooks on the next opti
   await r.waitForSelector(`[data-event=${e.id}] [data-response]:has-text("declined")`);
   await r.close();
   await page.goto(`${B}/#/event/${e.id}`);
-  await page.waitForSelector("#rebook");
-  await page.click("#rebook");
+  await page.waitForSelector("#rebookBox [data-rebook]");
+  const declined = [rid];
+  const offered = await page.$$eval("#rebookBox [data-rebook]", (bs) => bs.map((b) => b.dataset.rebook));
+  const before = (await api(`/api/events/${e.id}`)).body;
+  for (const id of offered) assert.ok(!before.quotes.find((q) => q.id === id).parts.some((p) => declined.includes(p.restaurantId)), "a backup uses the restaurant that declined");
+  await page.click(`#rebookBox [data-rebook="${offered[0]}"]`);
   await page.waitForSelector('[data-status="chosen"]');
   const ev = (await api(`/api/events/${e.id}`)).body;
-  assert.notEqual(ev.chosenQuoteId, "Q1");
+  assert.equal(ev.chosenQuoteId, offered[0]);
+  assert.equal(ev.payment, null);
 });
 
 await step("Committee cancels: charge follows the slab (2 to 7 days = 25%)", async () => {
@@ -362,6 +367,314 @@ await step("Bad input is rejected cleanly", async () => {
   assert.equal((await api("/api/events/NOPE")).status, 404);
   assert.equal((await api("/api/qr?text=https://evil.example")).status, 400);
   assert.equal((await api(`/api/events/${eventId}/vote`, { method: "POST", body: { name: "Late", quoteId: "Q1" } })).status, 400);
+});
+
+
+// ---------------- Added features: packages, custom quotes, calls, campus rules, FSSAI, backups, My restaurants, notifications ----------------
+const FORM = (over = {}) => ({ name: "Club dinner", meal: "dinner", eventTime: new Date(Date.now() + 12 * 86400000).toISOString(), headcount: 200, vegCount: 120, jainCount: 0, veganCount: 0, budgetPerHead: 220, venue: "Seminar Hall", campusRules: "No gas cylinders on campus; enter by Gate 2", ...over });
+const newEvent = async (over) => { const r = await api("/api/events", { method: "POST", body: { addressId: "addr_demo_1", form: FORM(over) } }); assert.equal(r.status, 200, JSON.stringify(r.body)); return r.body; };
+const lockEvent = async (id, quoteId) => { await api(`/api/events/${id}/choose`, { method: "POST", body: { quoteId } }); const r = await api(`/api/events/${id}/lock`, { method: "POST", body: { acceptTerms: true, receiverName: "Neha", receiverPhone: "9811111111" } }); assert.equal(r.status, 200, JSON.stringify(r.body)); return r.body; };
+const notes = async (to) => (await api(`/api/notifications?to=${to}`)).body;
+let pkgEvent;
+
+await step("Campus rules: saved from the form, shown to the committee; over 300 characters is rejected", async () => {
+  pkgEvent = await newEvent();
+  assert.equal(pkgEvent.brief.campusRules, "No gas cylinders on campus; enter by Gate 2");
+  await page.goto(`${B}/#/event/${pkgEvent.id}`);
+  await page.waitForSelector("#campusRules");
+  assert.match(await page.textContent("#campusRules"), /Gate 2/);
+  const r = await api("/api/events", { method: "POST", body: { addressId: "addr_demo_1", form: FORM({ campusRules: "x".repeat(301) }) } });
+  assert.equal(r.status, 400); assert.ok(r.body.fields.campusRules);
+});
+
+await step("FSSAI badge on every restaurant in every quote, marked as a demo licence", async () => {
+  const parts = await page.locator("[data-quote] .part").count();
+  assert.ok(parts >= 3);
+  assert.equal(await page.locator("[data-quote] .part [data-fssai]").count(), parts);
+  assert.match(await page.textContent("[data-quote] [data-fssai]"), /FSSAI verified \(demo licence\)/);
+  for (const q of pkgEvent.quotes) for (const p of q.parts) assert.match(p.fssai.number, /^DEMO-/);
+});
+
+await step("Package builder: Add stays off until every course is picked; with 3 options you must pick one to replace", async () => {
+  await page.waitForSelector("[data-open-pkg]");
+  await page.click("[data-open-pkg]");
+  await page.waitForSelector("#builderBox");
+  assert.equal(await page.isDisabled("#addPkg"), true);
+  const slots = await page.locator("#builderBox [data-slot]").count();
+  for (let i = 0; i < slots; i++) await page.locator(`#builderBox [data-slot="${i}"] input`).first().check();
+  assert.equal(await page.isDisabled("#addPkg"), false);
+  await page.click("#addPkg");
+  await page.waitForSelector("#msg .error");
+  assert.match(await page.textContent("#msg"), /Pick which one to replace/);
+  await page.selectOption("#pkgReplace", "Q3");
+  await page.click("#addPkg");
+  await page.waitForSelector('[data-kind="package"]');
+  const ev = (await api(`/api/events/${pkgEvent.id}`)).body;
+  assert.equal(ev.quotes.length, 3);
+  const pq = ev.quotes.find((q) => q.kind === "package");
+  assert.equal(pq.label, "Option C");
+  assert.equal(pq.foodTotal, pq.parts[0].package ? pq.parts[0].vegPlate.eventPrice * 200 : -1);
+  assert.equal(pq.total, pq.foodTotal + pq.gst + pq.packaging + pq.delivery + pq.fee);
+  assert.match(await page.textContent('[data-kind="package"]'), /Package/);
+  pkgEvent = ev;
+});
+
+await step("Package rules: wrong number of dishes, dishes from another course, duplicates and too-small events are refused", async () => {
+  const list = (await api(`/api/events/${pkgEvent.id}/packages`)).body;
+  const x = list.find((l) => l.fit.ok && l.package.slots.length >= 2);
+  const base = { restaurantId: x.restaurantId, packageId: x.package.id, replaceQuoteId: "Q2" };
+  let r = await api(`/api/events/${pkgEvent.id}/package-option`, { method: "POST", body: { ...base, picks: { 0: [] } } });
+  assert.equal(r.status, 400); assert.match(r.body.error, /pick exactly/);
+  r = await api(`/api/events/${pkgEvent.id}/package-option`, { method: "POST", body: { ...base, picks: { 0: [x.package.slots[1].dishes.find((d) => !x.package.slots[0].dishes.some((e) => e.id === d.id))?.id || "nope"], 1: [x.package.slots[1].dishes[0].id] } } });
+  assert.equal(r.status, 400); assert.match(r.body.error, /only dishes from this package/);
+  r = await api(`/api/events/${pkgEvent.id}/package-option`, { method: "POST", body: { ...base, packageId: "pkg_missing", picks: {} } });
+  assert.equal(r.status, 404);
+  const pq = pkgEvent.quotes.find((q) => q.kind === "package");
+  r = await api(`/api/events/${pkgEvent.id}/package-option`, { method: "POST", body: { restaurantId: pq.parts[0].restaurantId, packageId: pq.parts[0].package.id, picks: pq.parts[0].package.picks, replaceQuoteId: "Q2" } });
+  assert.equal(r.status, 400); assert.match(r.body.error, /already one of your options/);
+  const y = list.find((l) => l.fit.ok && l.package.id !== pq.parts[0].package.id);
+  r = await api(`/api/events/${pkgEvent.id}/package-option`, { method: "POST", body: { restaurantId: y.restaurantId, packageId: y.package.id, picks: Object.fromEntries(y.package.slots.map((s, i) => [i, s.dishes.slice(0, s.pick).map((d) => d.id)])) } });
+  assert.equal(r.status, 400); assert.match(r.body.error, /already have 3 options/);
+  const small = await newEvent({ headcount: 40, vegCount: 40, budgetPerHead: 400 });
+  const sl = (await api(`/api/events/${small.id}/packages`)).body;
+  assert.ok(sl.length && sl.every((l) => !l.fit.ok && l.fit.reasons.some((t) => /package minimum 50/.test(t) || /minimum/.test(t))));
+});
+
+await step("Vote page and restaurant card show the package; votes on a replaced option are removed", async () => {
+  await api(`/api/events/${pkgEvent.id}/vote`, { method: "POST", body: { name: "Ravi", quoteId: "Q2" } });
+  const v = await ctx.newPage();
+  await v.goto(`${B}/vote.html?e=${pkgEvent.id}`);
+  await v.waitForSelector("#vote");
+  assert.match(await v.textContent("#app"), /package "/);
+  await v.close();
+  const pq = pkgEvent.quotes.find((q) => q.kind === "package");
+  const list = (await api(`/api/events/${pkgEvent.id}/packages`)).body;
+  const other = list.find((l) => l.fit.ok && l.package.id !== pq.parts[0].package.id);
+  const picks = Object.fromEntries(other.package.slots.map((s, i) => [i, s.dishes.slice(0, s.pick).map((d) => d.id)]));
+  const r = await api(`/api/events/${pkgEvent.id}/package-option`, { method: "POST", body: { restaurantId: other.restaurantId, packageId: other.package.id, picks, replaceQuoteId: "Q2" } });
+  assert.equal(r.status, 200);
+  let ev = (await api(`/api/events/${pkgEvent.id}`)).body;
+  assert.equal(ev.votes.filter((x) => x.quoteId === "Q2").length, 0);
+  await lockEvent(pkgEvent.id, pq.id);
+  const rid = pq.parts[0].restaurantId;
+  const rp = await ctx.newPage();
+  await rp.goto(`${B}/restaurant.html?r=${rid}`);
+  await rp.waitForSelector(`[data-event=${pkgEvent.id}] [data-package]`);
+  const card = await rp.textContent(`[data-event=${pkgEvent.id}]`);
+  assert.match(card, new RegExp(pq.parts[0].package.name)); assert.match(card, /Campus rules:.*Gate 2/);
+  await rp.close();
+  assert.equal((await fetch(`${B}/api/events/${pkgEvent.id}/approval-pack.pdf`)).status, 200);
+  const late = await api(`/api/events/${pkgEvent.id}/package-option`, { method: "POST", body: { restaurantId: other.restaurantId, packageId: other.package.id, picks, replaceQuoteId: ev.quotes[0].id } });
+  assert.equal(late.status, 400); assert.match(late.body.error, /after the booking is locked/);
+});
+
+await step("Restaurant packages tab: errors listed, then a new package saved and offered to committees", async () => {
+  const rp = await ctx.newPage();
+  rp.on("dialog", (dlg) => dlg.accept());
+  await rp.goto(`${B}/restaurant.html?r=demo_r2`);
+  await rp.click('[data-tab="packages"]');
+  await rp.waitForSelector("#newPkg");
+  await rp.click("#newPkg");
+  await rp.click("#savePkg");
+  await rp.waitForSelector("#pkgErrors .error");
+  const errs = await rp.textContent("#pkgErrors");
+  assert.match(errs, /name/); assert.match(errs, /Price per head/); assert.match(errs, /at least one dish/);
+  await rp.fill("#pName", "Sadya Special"); await rp.fill("#pPrice", "160"); await rp.fill("#pMin", "50");
+  await rp.locator('[data-slotrow="0"] [data-dish]').nth(1).check();
+  await rp.locator('[data-slotrow="0"] [data-dish]').nth(2).check();
+  await rp.click("#addSlot");
+  await rp.fill('[data-slotrow="1"] [data-sname]', "Dessert");
+  const n = await rp.locator('[data-slotrow="1"] [data-dish]').count();
+  await rp.locator('[data-slotrow="1"] [data-dish]').nth(n - 1).check();
+  await rp.click("#savePkg");
+  await rp.waitForSelector('[data-pkgrow]:has-text("Sadya Special")');
+  await rp.close();
+  const saved = (await api("/api/restaurants/demo_r2/packages")).body.packages.find((p) => p.name === "Sadya Special");
+  assert.equal(saved.slots.length, 2); assert.equal(saved.pricePerHead, 160);
+  let r = await api("/api/restaurants/demo_r2/packages", { method: "POST", body: { name: "sadya special", pricePerHead: 100, slots: saved.slots.map((s) => ({ name: s.name, pick: 1, dishIds: s.dishes.map((d) => d.id) })) } });
+  assert.equal(r.status, 400); assert.match(r.body.error, /already have a package/);
+  const nv = (await api("/api/restaurants/demo_r2/menu")).body.items.find((i) => i.isVeg === false);
+  r = await api("/api/restaurants/demo_r2/packages", { method: "POST", body: { name: "Veg trap", pricePerHead: 100, vegOnly: true, slots: [{ name: "Main", pick: 1, dishIds: [nv.id] }] } });
+  assert.equal(r.status, 400); assert.match(r.body.error, /veg-only/);
+  r = await api("/api/restaurants/demo_r2/packages", { method: "POST", body: { name: "Too cheap", pricePerHead: 49, slots: [{ name: "Main", pick: 2, dishIds: [nv.id] }] } });
+  assert.equal(r.status, 400); assert.ok(r.body.fields.list.some((t) => /pick 2 from a pool of 1/.test(t)));
+  const fresh = await newEvent();
+  assert.ok((await api(`/api/events/${fresh.id}/packages`)).body.some((l) => l.package.name === "Sadya Special"));
+  assert.equal((await api(`/api/restaurants/demo_r2/packages/${saved.id}`, { method: "DELETE" })).status, 200);
+  assert.ok(!(await api(`/api/events/${fresh.id}/packages`)).body.some((l) => l.package.name === "Sadya Special"));
+});
+
+let customEvent;
+await step("Custom quote: too-short request refused; restaurant is notified, replies; committee adds it in place of an option", async () => {
+  customEvent = await newEvent();
+  await page.goto(`${B}/#/event/${customEvent.id}`);
+  await page.waitForFunction(() => document.querySelectorAll("#crRest option").length > 1);
+  await page.selectOption("#crRest", "demo_r1");
+  await page.fill("#crMsg", "short");
+  await page.click("#crSend");
+  await page.waitForSelector("#msg .error");
+  await page.fill("#crMsg", "Kerala sadya on banana leaf, 12 dishes, less spicy");
+  await page.click("#crSend");
+  await page.waitForSelector('[data-cr] .badge:has-text("Waiting for reply")');
+  const dup = await api(`/api/events/${customEvent.id}/custom-requests`, { method: "POST", body: { restaurantId: "demo_r1", message: "Another request for the same event" } });
+  assert.equal(dup.status, 400);
+  assert.ok((await notes("demo_r1")).items.some((n) => /Custom quote request/.test(n.text)));
+  const rp = await ctx.newPage();
+  await rp.goto(`${B}/restaurant.html?r=demo_r1`);
+  await rp.waitForFunction(() => !document.querySelector("#bellCount").classList.contains("hidden"));
+  await rp.click('[data-tab="requests"]');
+  await rp.waitForSelector(`[data-custom] [data-reply]`);
+  await rp.fill('[data-custom] [data-f="price"]', "20");
+  await rp.click("[data-custom] [data-reply]");
+  await rp.waitForSelector("#msg .error");
+  await rp.fill('[data-custom] [data-f="price"]', "150");
+  await rp.fill('[data-custom] [data-f="menu"]', "Rice, sambar, avial, thoran, payasam");
+  await rp.click("[data-custom] [data-reply]");
+  await rp.waitForSelector('[data-custom] .badge:has-text("Quote sent")');
+  await rp.close();
+  assert.ok((await notes("committee")).items.some((n) => /sent a custom quote/.test(n.text)));
+  await page.reload();
+  await page.waitForSelector("[data-add-custom]");
+  await page.click("[data-add-custom]");
+  await page.waitForSelector("#msg .error");
+  const reqId = await page.getAttribute("[data-add-custom]", "data-add-custom");
+  await page.selectOption(`#crReplace_${reqId}`, "Q1");
+  await page.click("[data-add-custom]");
+  await page.waitForSelector('[data-kind="custom"]');
+  const ev = (await api(`/api/events/${customEvent.id}`)).body;
+  const cq = ev.quotes.find((q) => q.kind === "custom");
+  assert.equal(cq.label, "Option A"); assert.equal(cq.foodTotal, 150 * 200);
+  assert.equal((await api(`/api/events/${customEvent.id}/custom-requests/${reqId}/add`, { method: "POST", body: {} })).status, 400);
+});
+
+await step("Request a call: bad mobile numbers refused; restaurant sees a tap-to-call number and marks it called", async () => {
+  await page.selectOption("#callRest", "demo_r1");
+  await page.fill("#callName", "Asha"); await page.fill("#callPhone", "12345");
+  await page.click("#callBtn");
+  await page.waitForSelector("#msg .error");
+  assert.match(await page.textContent("#msg"), /10-digit Indian mobile/);
+  for (const bad of ["5876543210", "98765432101", "abcdefghij"]) assert.equal((await api(`/api/events/${customEvent.id}/call-request`, { method: "POST", body: { restaurantId: "demo_r1", name: "A", phone: bad } })).status, 400);
+  assert.equal((await api(`/api/events/${customEvent.id}/call-request`, { method: "POST", body: { restaurantId: "demo_r1", name: "", phone: "9876543210" } })).status, 400);
+  await page.fill("#callPhone", "+91 98765 43210"); await page.fill("#callTopic", "Gas cylinders");
+  await page.click("#callBtn");
+  await page.waitForSelector("[data-call]");
+  const rp = await ctx.newPage();
+  await rp.goto(`${B}/restaurant.html?r=demo_r1`);
+  await rp.click('[data-tab="requests"]');
+  await rp.waitForSelector('[data-callreq] a[href="tel:+919876543210"]');
+  await rp.click("[data-callreq] [data-called]");
+  await rp.waitForSelector('[data-callreq] .badge:has-text("Called")');
+  await rp.close();
+});
+
+await step("My restaurants: save from a quote card, bad phone refused, listed on home with phone, removed", async () => {
+  await page.goto(`${B}/#/event/${customEvent.id}`);
+  await page.waitForSelector("[data-save]");
+  const rid = await page.getAttribute("[data-save]", "data-save");
+  await page.click("[data-save]");
+  await page.waitForSelector(`[data-quote] [data-saved-mark]`);
+  assert.equal((await api("/api/my-restaurants", { method: "POST", body: { restaurantId: rid, phone: "123" } })).status, 400);
+  assert.equal((await api("/api/my-restaurants", { method: "POST", body: { restaurantId: rid, phone: "09812345678", note: "Great biryani" } })).status, 200);
+  await page.goto(`${B}/`);
+  await page.waitForSelector(`[data-saved="${rid}"]`);
+  assert.match(await page.textContent(`[data-saved="${rid}"]`), /9812345678/);
+  assert.equal(await page.locator(`[data-saved="${rid}"] a[href="tel:+919812345678"]`).count(), 1);
+  await page.click(`[data-unsave="${rid}"]`);
+  await page.waitForFunction((id) => !document.querySelector(`[data-saved="${id}"]`), rid);
+  assert.equal((await api(`/api/my-restaurants/${rid}`, { method: "DELETE" })).status, 404);
+});
+
+await step("Notifications: bell shows unread count, panel lists them, a new one pops a toast, mark all read clears it", async () => {
+  await page.goto(`${B}/`);
+  await page.waitForFunction(() => !document.querySelector("#bellCount").classList.contains("hidden"));
+  await page.click("#bell");
+  await page.waitForSelector("#notifPanel .notif.unread");
+  await page.click("#readAll");
+  await page.waitForFunction(() => document.querySelector("#bellCount").classList.contains("hidden"));
+  assert.equal((await notes("committee")).unread, 0);
+  await page.click("body");
+  await api(`/api/events/${customEvent.id}/vote`, { method: "POST", body: { name: "Meera", quoteId: "Q2" } });
+  await page.waitForSelector('.toast:has-text("Meera voted")', { timeout: 15000 });
+  const one = (await notes("committee")).items.find((n) => !n.read);
+  assert.equal((await api(`/api/notifications/${one.id}/read`, { method: "POST" })).status, 200);
+  assert.equal((await api("/api/notifications?to=nobody")).status, 400);
+});
+
+await step("4-hour reminder fires once; committee moves to a backup with a full refund; fresh quotes leave the restaurant out", async () => {
+  const e = await newEvent();
+  await lockEvent(e.id, "Q1");
+  const late = e.quotes[0].parts.map((p) => p.restaurantId);
+  db.data.events[e.id].lockedAt = new Date(Date.now() - 5 * 3600000).toISOString(); db.save();
+  const count = async () => (await notes("committee")).items.filter((n) => n.eventId === e.id && /hasn't replied/.test(n.text)).length;
+  assert.equal(await count(), late.length);
+  assert.equal(await count(), late.length); // not repeated
+  assert.ok((await notes(late[0])).items.some((n) => n.eventId === e.id && /Reply overdue/.test(n.text)));
+  await page.goto(`${B}/#/event/${e.id}`);
+  await page.waitForSelector("#releaseNoReply");
+  await page.click("#releaseNoReply");
+  await page.waitForSelector("#rebookBox");
+  assert.match(await page.textContent("#rebookBox"), /didn't reply in 4 hours/);
+  let ev = (await api(`/api/events/${e.id}`)).body;
+  assert.equal(ev.status, "needs_rebook"); assert.equal(ev.refund.amount, ev.payment.paidByCommittee);
+  assert.equal((await api(`/api/restaurants/${late[0]}/events/${e.id}/respond`, { method: "POST", body: { action: "accept" } })).status, 400);
+  await page.click("#freshQuotes");
+  await page.waitForSelector('[data-status="quoted"]');
+  ev = (await api(`/api/events/${e.id}`)).body;
+  assert.ok(ev.quotes.length >= 1);
+  for (const q of ev.quotes) assert.ok(!q.parts.some((p) => late.includes(p.restaurantId)), "fresh quotes include the restaurant that didn't reply");
+  const early = await newEvent();
+  await lockEvent(early.id, "Q1");
+  assert.equal((await api(`/api/events/${early.id}/release-noreply`, { method: "POST" })).status, 400);
+});
+
+await step("48-hour reminder: committee told once when free headcount changes are about to close", async () => {
+  const soon = new Date(Date.now() + 55 * 3600000);
+  const e = await newEvent({ headcount: 100, vegCount: 60, eventTime: soon.toISOString() });
+  assert.ok(e.quotes.length >= 1, "no quotes 55 hours out");
+  await lockEvent(e.id, e.quotes[0].id);
+  const items = (await notes("committee")).items.filter((n) => n.eventId === e.id && /Free headcount changes/.test(n.text));
+  assert.equal(items.length, 1); assert.match(items[0].text, /close in about 7 hours/);
+  await notes("committee");
+  assert.equal((await notes("committee")).items.filter((n) => n.eventId === e.id && /Free headcount changes/.test(n.text)).length, 1);
+});
+
+await step("Same as last year carries the package and dishes forward and marks last year's restaurant", async () => {
+  const pq = pkgEvent.quotes.find((q) => q.kind === "package");
+  const rid = pq.parts[0].restaurantId;
+  assert.equal((await api(`/api/restaurants/${rid}/events/${pkgEvent.id}/respond`, { method: "POST", body: { action: "accept" } })).status, 200);
+  assert.equal((await api(`/api/events/${pkgEvent.id}/complete`, { method: "POST", body: { quantity: 5, temperature: 4, timing: 5 } })).status, 200);
+  const next = new Date(Date.now() + 30 * 86400000).toISOString();
+  const c = await api(`/api/events/${pkgEvent.id}/clone`, { method: "POST", body: { eventTime: next, headcount: 220 } });
+  assert.equal(c.status, 200);
+  assert.equal(c.body.brief.campusRules, pkgEvent.brief.campusRules);
+  const carried = c.body.quotes.find((q) => q.kind === "package");
+  assert.ok(carried, "package not carried forward");
+  assert.equal(carried.parts[0].package.id, pq.parts[0].package.id);
+  assert.deepEqual(carried.parts[0].package.picks, pq.parts[0].package.picks);
+  assert.equal(carried.foodTotal, carried.parts[0].vegPlate.eventPrice * 220);
+  assert.ok(c.body.quotes.length <= 3);
+  await page.goto(`${B}/#/event/${c.body.id}`);
+  await page.waitForSelector('[data-quote] .badge:has-text("Booked last year")');
+});
+
+await step("Phone layout: no sideways scrolling on the home, event and restaurant pages", async () => {
+  const m = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  m.on("pageerror", (e) => consoleErrors.push(e.message));
+  for (const url of [`${B}/`, `${B}/#/event/${customEvent.id}`, `${B}/restaurant.html?r=demo_r1`]) {
+    await m.goto(url);
+    await m.waitForSelector("footer.disclaimer");
+    await m.waitForTimeout(400);
+    const w = await m.evaluate(() => document.documentElement.scrollWidth);
+    assert.ok(w <= 392, `${url} is ${w}px wide on a 390px phone`);
+  }
+  await m.close();
+});
+
+await step("Lock refuses a receiver phone that isn't an Indian mobile", async () => {
+  const e = await newEvent();
+  await api(`/api/events/${e.id}/choose`, { method: "POST", body: { quoteId: "Q1" } });
+  const r = await api(`/api/events/${e.id}/lock`, { method: "POST", body: { acceptTerms: true, receiverName: "Neha", receiverPhone: "12345" } });
+  assert.equal(r.status, 400); assert.match(r.body.error, /10-digit/);
 });
 
 await step("No JavaScript errors in any page", async () => { assert.deepEqual(consoleErrors, []); });

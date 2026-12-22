@@ -3,7 +3,8 @@
 <title>Vote · Swiggy Event Orders</title><link rel="stylesheet" href="/app.css"></head>
 <body><main id="app" style="max-width:720px"></main>
 <script type="module">
-import { api, inr, when, esc, $, showError } from "/common.js";
+import { api, inr, when, esc, $, showError, renderHeader } from "/common.js";
+await renderHeader("vote");
 const id = new URLSearchParams(location.search).get("e");
 const app = $("#app");
 async function render(note) {
@@ -15,7 +16,7 @@ async function render(note) {
     ${note || ""}
     ${open ? `<div class="card"><div class="field"><label for="name">Your name</label><input id="name" placeholder="Name"></div>
     ${ev.quotes.map((q) => `<label class="quote" style="margin-bottom:10px;cursor:pointer;color:var(--dark)"><div class="row"><input type="radio" name="q" value="${q.id}"><b>${esc(q.label)}</b> · <span class="price" style="font-size:20px">${inr(q.allInPerHead)}</span> <span class="muted">per head</span> <span class="muted">(${ev.tally[q.id]} votes)</span></div>
-      ${q.parts.map((p) => `<div class="muted">${esc(p.restaurantName)}: ${esc(p.vegPlate.items.map((i) => i.name).join(" + "))}${p.nonVegPlate && p.nonVegHeads ? ` / ${esc(p.nonVegPlate.items.map((i) => i.name).join(" + "))}` : ""}</div>`).join("")}</label>`).join("")}
+      ${q.parts.map((p) => `<div class="muted">${esc(p.restaurantName)}: ${p.package ? `package "${esc(p.package.name)}": ${esc(p.package.slots.map((s) => s.dishes.map((d) => d.name).join(", ")).join(" + "))}` : p.custom ? `custom menu: ${esc(p.custom.menu.join(", "))}` : `${esc(p.vegPlate.items.map((i) => i.name).join(" + "))}${p.nonVegPlate && p.nonVegHeads ? ` / ${esc(p.nonVegPlate.items.map((i) => i.name).join(" + "))}` : ""}`}</div>`).join("")}</label>`).join("")}
     <button id="vote">Submit vote</button></div>` : `<div class="notice">Voting is closed. The committee head has chosen ${esc(ev.quotes.find((q) => q.id === ev.chosenQuoteId)?.label || "an option")}.</div>`}`;
   $("#vote")?.addEventListener("click", async () => {
     try {

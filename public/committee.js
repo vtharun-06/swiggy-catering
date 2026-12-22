@@ -1,12 +1,12 @@
 // Committee app: create an event, compare quotes, vote, lock, manage, and wrap up.
-import { api, inr, when, time, esc, $, showError, statusBadge, renderHeader } from "/common.js";
+import { api, inr, when, time, esc, $, showError, statusBadge, renderHeader, dot, ratingChip, fssaiBadge } from "/common.js";
 
 const app = $("#app");
 let STATUS = {};
 let trackTimer = null;
 
 window.addEventListener("hashchange", route);
-(async () => { STATUS = await renderHeader("committee"); route(); })();
+(async () => { STATUS = await renderHeader("committee", { audience: () => "committee" }); route(); })();
 
 function route() {
   clearInterval(trackTimer);
@@ -18,8 +18,8 @@ function route() {
 // ---------------- Home: new event + list ----------------
 async function renderHome() {
   app.innerHTML = `
-    <h1>Book food for your event</h1>
-    <p class="muted">Fill in the event details. You'll get 3 comparable quotes from Swiggy restaurants near the venue. Fields marked * are required.</p>
+    <div class="hero"><h1>Book food for your event</h1>
+    <p>Fill in the event details. You'll get 3 comparable quotes from Swiggy restaurants near the venue, or build your own package. Fields marked * are required.</p></div>
     <div class="card" id="eventForm">
       <div class="grid2">
         <div class="field"><label for="f_name">Event name *</label><input id="f_name" maxlength="80" placeholder="Fest dinner"><div class="field-error" data-err="name"></div></div>
@@ -36,13 +36,17 @@ async function renderHome() {
       <div class="field"><label for="f_special">Special requests (optional)</label>
         <textarea id="f_special" maxlength="500" placeholder="e.g. Less spicy, serve by 8:15 pm, 10 people with nut allergy, no plastic cutlery"></textarea>
         <div class="muted"><span id="f_count">0</span>/500</div><div class="field-error" data-err="specialRequests"></div></div>
+      <div class="field"><label for="f_campus">Campus rules for vendors (optional)</label>
+        <textarea id="f_campus" maxlength="300" placeholder="e.g. No gas cylinders on campus, enter by Gate 2 only, vehicles out by 10 pm, no plastic"></textarea>
+        <div class="muted">Shown to the restaurant on its booking card and in the approval pack.</div><div class="field-error" data-err="campusRules"></div></div>
       <div class="row">
-        <div><label for="address">Deliver to (your saved Swiggy address) *</label><select id="address"><option>Loading…</option></select></div>
+        <div style="flex:1;min-width:0;max-width:100%"><label for="address">Deliver to (your saved Swiggy address) *</label><select id="address" style="width:100%"><option>Loading…</option></select></div>
         <div style="align-self:flex-end"><button id="create">Get 3 quotes</button></div>
       </div>
       <div id="preview"></div>
     </div>
     <div class="card"><h2>Your events</h2><div id="events" class="muted">Loading…</div></div>
+    <div class="card"><h2>My restaurants</h2><p class="muted">Restaurants your committee saved, with the contact number you got on the call. They're marked on next year's quotes.</p><div id="myRestaurants" class="muted">Loading…</div></div>
     <div class="card"><h2>Past Swiggy orders <span class="live-tag">Swiggy MCP</span></h2><div id="history" class="muted">Loading…</div></div>`;
 
   api("/api/addresses").then((a) => {
@@ -65,7 +69,7 @@ async function renderHome() {
       name: $("#f_name").value, meal: $("#f_meal").value,
       eventTime: date && tm ? new Date(`${date}T${tm}`).toISOString() : "",
       headcount: $("#f_headcount").value, vegCount: $("#f_veg").value, jainCount: $("#f_jain").value, veganCount: $("#f_vegan").value,
-      budgetPerHead: $("#f_budget").value, venue: $("#f_venue").value, specialRequests: $("#f_special").value,
+      budgetPerHead: $("#f_budget").value, venue: $("#f_venue").value, specialRequests: $("#f_special").value, campusRules: $("#f_campus").value,
     };
     if (!$("#address").value) return showError($("#preview"), new Error("Pick a delivery address. Add one in the Swiggy app if the list is empty."));
     ev.target.disabled = true; ev.target.textContent = "Finding restaurants…";
@@ -81,6 +85,11 @@ async function renderHome() {
   api("/api/events").then((list) => {
     $("#events").innerHTML = list.length ? list.map((e) => `<div class="list-item"><div><a href="#/event/${e.id}"><b>${esc(e.brief.name)}</b></a> <span class="muted">${esc(e.id)}</span><div class="muted">${when(e.brief.eventTime)} · ${e.headcount} people · ${esc(e.brief.venue || "")}</div></div>${statusBadge(e.status)}</div>`).join("") : "No events yet.";
   });
+  const drawSaved = () => api("/api/my-restaurants").then((list) => {
+    $("#myRestaurants").innerHTML = list.length ? list.map((r) => `<div class="list-item" data-saved="${esc(r.restaurantId)}"><div><b>${esc(r.name)}</b> ${fssaiBadge(r.fssai)}<div class="muted">${r.phone ? `Phone <a href="tel:+91${esc(r.phone)}">${esc(r.phone)}</a>` : "No phone saved"}${r.note ? ` · ${esc(r.note)}` : ""}</div></div><button class="ghost small" data-unsave="${esc(r.restaurantId)}">Remove</button></div>`).join("") : "None saved yet. Save a restaurant from its quote card.";
+    document.querySelectorAll("[data-unsave]").forEach((b) => b.onclick = async () => { await api(`/api/my-restaurants/${b.dataset.unsave}`, { method: "DELETE" }); drawSaved(); });
+  }).catch((e) => showError($("#myRestaurants"), e));
+  drawSaved();
   api(`/api/orders/history`).then((h) => {
     const o = h.orders || [];
     $("#history").innerHTML = o.length ? `<table><tr><th>Order</th><th>Restaurant</th><th>Items</th><th class="num">Total</th><th>Status</th></tr>${o.map((x) => `<tr><td>${esc(x.orderId)}</td><td>${esc(x.restaurantName)}</td><td>${esc(x.orderedItems)}</td><td class="num">${inr(x.orderTotal)}</td><td>${esc(x.orderStatus)}</td></tr>`).join("")}</table>` : "No orders yet.";
@@ -106,11 +115,12 @@ async function renderEvent(id) {
   app.innerHTML = `
     <a href="#/" class="muted">← All events</a>
     <div class="row" style="justify-content:space-between;margin-top:8px"><div><h1>${esc(ev.brief.name)}</h1>
-      <div class="muted">${esc(ev.id)} · ${when(ev.brief.eventTime)} · ${ev.headcount} people (veg ${ev.brief.vegCount}, Jain ${ev.brief.jainCount}, vegan ${ev.brief.veganCount}) · ${esc(ev.brief.venue || "")} · budget ${inr(ev.brief.budgetPerHead)} per head</div>${ev.brief.specialRequests ? `<div class="notice" id="specialReq" style="margin-top:6px"><b>Special requests:</b> ${esc(ev.brief.specialRequests)}</div>` : ""}</div>
+      <div class="muted">${esc(ev.id)} · ${when(ev.brief.eventTime)} · ${ev.headcount} people (veg ${ev.brief.vegCount}, Jain ${ev.brief.jainCount}, vegan ${ev.brief.veganCount}) · ${esc(ev.brief.venue || "")} · budget ${inr(ev.brief.budgetPerHead)} per head</div>${ev.brief.specialRequests ? `<div class="notice" id="specialReq" style="margin-top:6px"><b>Special requests:</b> ${esc(ev.brief.specialRequests)}</div>` : ""}${ev.brief.campusRules ? `<div class="notice purple" id="campusRules" style="margin-top:6px"><b>Campus rules:</b> ${esc(ev.brief.campusRules)}</div>` : ""}</div>
       ${statusBadge(ev.status)}</div>
     ${stepper(ev.status)}
     <div id="msg"></div>
-    ${ev.status === "needs_rebook" ? `<div class="error"><b>The restaurant ${ev.cancellation?.by === "restaurant" ? "cancelled" : "declined"}.</b> You get a full refund (simulated)${ev.cancellation?.by === "restaurant" ? ` and the restaurant pays a ${inr(ev.cancellation.charge)} charge` : ""}. <button id="rebook">Rebook on the next option</button></div>` : ""}
+    ${ev.status === "needs_rebook" ? rebookBanner(ev) : ""}
+    ${ev.pendingTooLong ? `<div class="notice" id="noReply"><b>No reply in 4 hours.</b> The restaurant hasn't confirmed yet. You can wait, or move to a backup restaurant with a full refund. <button class="small" id="releaseNoReply">Move to a backup</button></div>` : ""}
     ${ev.status === "no_quotes" ? `<div class="error">No restaurant could quote for this event. ${ev.excluded.map((x) => `${esc(x.restaurant.name)}: ${esc(x.reasons.join(", "))}`).join("; ")}</div>` : ""}
 
     <section class="card"><div class="row" style="justify-content:space-between"><h2>Compare quotes</h2>
@@ -119,6 +129,11 @@ async function renderEvent(id) {
       <div class="grid g3">${ev.quotes.map((q) => quoteCard(q, ev, tally[q.id], locked)).join("")}</div>
       ${ev.excluded?.length ? `<details style="margin-top:12px"><summary class="muted">${ev.excluded.length} restaurant(s) could not quote</summary><ul class="muted">${ev.excluded.map((x) => `<li>${esc(x.restaurant.name)}: ${esc(x.reasons.join(", "))}</li>`).join("")}</ul></details>` : ""}
     </section>
+
+    ${!locked && ev.status !== "no_quotes" ? `<section class="card" id="builder"><h2>Build your own package</h2>
+      <p class="muted">Restaurants set the courses and dish choices at one price per head. Pick your dishes and add the package to the comparison.</p>
+      <div id="pkgList" class="grid g3"><span class="muted">Loading packages…</span></div><div id="pkgEditor"></div></section>` : ""}
+    ${!["completed", "cancelled"].includes(ev.status) ? customSection(ev, locked) : ""}
 
     ${!locked ? `<section class="card"><h2>Let the committee vote</h2>
       <p>Share this link in your committee group. Each member picks one option.</p>
@@ -133,6 +148,7 @@ async function renderEvent(id) {
     ${["locked", "confirmed"].includes(ev.status) ? manageSection(ev, chosen) : ""}
     ${["confirmed", "completed"].includes(ev.status) ? eventDaySection(ev, chosen) : ""}
     ${ev.status === "confirmed" ? afterSection(ev) : ""}
+    ${chosen && ["confirmed", "completed"].includes(ev.status) ? saveSection(ev, chosen) : ""}
     ${["confirmed", "completed", "locked", "cancelled"].includes(ev.status) ? packSection(ev) : ""}
     ${ev.orders.length ? `<section class="card"><h2>Swiggy orders for this event</h2>${ev.orders.map((o) => `<div class="list-item"><div><b>${o.kind === "topup" ? "Same-day top-up" : "Tasting"}</b> · ${esc(o.orderId)} · ${esc(o.restaurantName)} · ${inr(o.amount)} · ${esc(o.paymentMethod)}</div><div><span class="badge" data-order-status="${esc(o.orderId)}">${esc(o.status)}</span> <button class="secondary" data-track="${esc(o.orderId)}">Track</button></div></div>`).join("")}<div id="trackBox"></div></section>` : ""}
 
@@ -141,18 +157,34 @@ async function renderEvent(id) {
   bindEvent(ev, chosen, voteLink);
 }
 
+function partBody(p, ev) {
+  const lastYear = (ev.lastYearRestaurants || []).includes(p.restaurantId);
+  const saved = (ev.saved || []).includes(p.restaurantId);
+  const head = `<div class="row" style="gap:6px"><b>${esc(p.restaurantName)}</b> ${ratingChip(p.rating)} ${fssaiBadge(p.fssai)}${lastYear ? ' <span class="badge purple">Booked last year</span>' : ""}${saved ? ' <span class="badge orange" data-saved-mark>★ Saved</span>' : ""}${p.optedIn ? "" : ' <span class="demo-tag">not opted in yet</span>'}</div><div class="muted">${esc(p.area || "")}</div>`;
+  let body;
+  if (p.package) {
+    body = `<div><span class="tag-kind pkg">Package</span> <b>${esc(p.package.name)}</b> · ${inr(p.vegPlate.eventPrice)} per head</div>
+      ${p.package.slots.map((sl) => `<div class="muted" style="margin-top:4px">${esc(sl.slot)}</div>${sl.dishes.map((d) => `<div class="dish">${dot(d.isVeg)}${esc(d.name)}</div>`).join("")}`).join("")}
+      <div class="muted">${p.heads} people${p.nonVegHeads ? ` (${p.vegHeads} veg plates, ${p.nonVegHeads} with the non-veg dishes)` : " · everyone gets the veg menu"}</div>`;
+  } else if (p.custom) {
+    body = `<div><span class="tag-kind custom">Custom quote</span> ${inr(p.vegPlate.eventPrice)} per head for all ${p.heads} people</div>
+      ${p.custom.menu.map((d) => `<div class="dish">• ${esc(d)}</div>`).join("")}${p.custom.note ? `<div class="muted">"${esc(p.custom.note)}"</div>` : ""}`;
+  } else {
+    body = `<div class="muted">${p.heads} people (${p.vegHeads} veg, ${p.nonVegHeads} non-veg)</div>
+      <div>${p.vegPlate.items.map((i) => `<div class="dish">${dot(true)}${esc(i.name)}</div>`).join("")}<div class="muted">Veg plate <s>${inr(p.vegPlate.retail)}</s> <b style="color:var(--dark)">${inr(p.vegPlate.eventPrice)}</b></div></div>
+      ${p.nonVegPlate && p.nonVegHeads ? `<div style="margin-top:4px">${p.nonVegPlate.items.map((i) => `<div class="dish">${dot(i.isVeg)}${esc(i.name)}</div>`).join("")}<div class="muted">Non-veg plate <s>${inr(p.nonVegPlate.retail)}</s> <b style="color:var(--dark)">${inr(p.nonVegPlate.eventPrice)}</b></div></div>` : ""}`;
+  }
+  const saveBtn = saved ? "" : `<button class="ghost small" data-save="${esc(p.restaurantId)}">☆ Save to My restaurants</button>`;
+  return `<div class="part">${head}${body}${saveBtn}</div>`;
+}
+
 function quoteCard(q, ev, votes, locked) {
   const isChosen = q.id === ev.chosenQuoteId;
-  return `<div class="quote ${isChosen ? "chosen" : ""}" data-quote="${q.id}">
+  return `<div class="quote ${isChosen ? "chosen" : ""}" data-quote="${q.id}" data-kind="${esc(q.kind || "auto")}">
     <div class="row" style="justify-content:space-between"><b>${esc(q.label)}</b>${q.withinBudget ? '<span class="badge green">Within budget</span>' : '<span class="badge red">Over budget</span>'}</div>
     <div class="price">${inr(q.allInPerHead)} <small>per head, all-in</small></div>
     <div class="muted">Total ${inr(q.total)} for ${ev.headcount} people · ${q.parts.length} restaurant${q.parts.length > 1 ? "s" : ""}</div>
-    ${q.parts.map((p) => `<div style="border-top:1px solid var(--line);padding-top:8px">
-      <b>${esc(p.restaurantName)}</b> <span class="muted">★ ${p.rating ?? "-"} · ${esc(p.area || "")}</span>${p.optedIn ? "" : ' <span class="demo-tag">not opted in yet</span>'}
-      <div class="muted">${p.heads} people (${p.vegHeads} veg, ${p.nonVegHeads} non-veg)</div>
-      <div>Veg: ${esc(p.vegPlate.items.map((i) => i.name).join(" + "))} · <s class="muted">${inr(p.vegPlate.retail)}</s> <b>${inr(p.vegPlate.eventPrice)}</b></div>
-      ${p.nonVegPlate && p.nonVegHeads ? `<div>Non-veg: ${esc(p.nonVegPlate.items.map((i) => i.name).join(" + "))} · <s class="muted">${inr(p.nonVegPlate.retail)}</s> <b>${inr(p.nonVegPlate.eventPrice)}</b></div>` : ""}
-    </div>`).join("")}
+    ${q.parts.map((p) => partBody(p, ev)).join("")}
     <details><summary class="muted">Price breakdown</summary><table>
       <tr><td>Food at event price</td><td class="num">${inr(q.foodTotal)}</td></tr><tr><td>GST on food (5%)</td><td class="num">${inr(q.gst)}</td></tr>
       <tr><td>Packing</td><td class="num">${inr(q.packaging)}</td></tr><tr><td>Delivery in 3 waves (${q.riders} rider trips)</td><td class="num">${inr(q.delivery)}</td></tr>
@@ -161,6 +193,52 @@ function quoteCard(q, ev, votes, locked) {
     <div class="muted">${votes} vote(s)</div>
     ${locked ? (isChosen ? '<span class="badge orange">Booked</span>' : "") : `<button data-choose="${q.id}" ${isChosen ? "disabled" : ""}>${isChosen ? "Chosen" : "Choose this option"}</button>`}
   </div>`;
+}
+
+function rebookBanner(ev) {
+  const why = ev.cancellation?.by === "restaurant" ? "cancelled" : Object.values(ev.restaurantResponses || {}).some((r) => r.status === "expired") ? "didn't reply in 4 hours" : "declined";
+  const backups = ev.quotes.filter((q) => (ev.backups || []).includes(q.id));
+  return `<div class="error" id="rebookBox"><b>The restaurant ${why}.</b> You get a full refund (simulated)${ev.cancellation?.by === "restaurant" ? ` and the restaurant pays a ${inr(ev.cancellation.charge)} charge` : ""}.
+    ${backups.length ? `<div style="margin-top:8px"><b>Backup options ready:</b></div>${backups.map((q) => `<div class="list-item"><div>${esc(q.label)}: ${esc(q.parts.map((p) => p.restaurantName).join(" + "))} · <b>${inr(q.allInPerHead)}</b> per head</div><button class="small" data-rebook="${q.id}">Rebook with this</button></div>`).join("")}` : `<div style="margin-top:6px">No backup left in your options.</div>`}
+    <div class="row" style="margin-top:8px"><button class="secondary small" id="freshQuotes">Get fresh quotes</button><span class="muted">Fresh quotes leave out the restaurant that ${why === "cancelled" ? "cancelled" : "dropped out"}.</span></div></div>`;
+}
+
+function customSection(ev, locked) {
+  return `<section class="card" id="customSection"><h2>Need something different?</h2><div class="grid g2">
+    ${!locked ? `<div><h3>Ask for a custom quote</h3><p class="muted">Describe a menu the packages don't cover. The restaurant replies with a price per head, and you can add it as an option.</p>
+      <div class="field"><label for="crRest">Restaurant</label><select id="crRest"><option value="">Loading…</option></select></div>
+      <div class="field"><label for="crMsg">What do you need?</label><textarea id="crMsg" maxlength="500" placeholder="e.g. Kerala sadya on banana leaf, 12 dishes, less spicy"></textarea></div>
+      <button id="crSend">Send request</button>
+      <div id="crList">${(ev.customRequests || []).map((r) => customRow(r, ev)).join("")}</div></div>` : ""}
+    <div><h3>Request a call</h3><p class="muted">Settle campus rules (gas, entry gate, timings) on a quick call. The restaurant gets your number and calls you back.</p>
+      <div class="field"><label for="callRest">Restaurant</label><select id="callRest"><option value="">Loading…</option></select></div>
+      <div class="grid2"><div class="field"><label for="callName">Your name</label><input id="callName" maxlength="60"></div>
+      <div class="field"><label for="callPhone">Mobile number</label><input id="callPhone" inputmode="numeric" placeholder="10-digit mobile"></div></div>
+      <div class="field"><label for="callTopic">Topic (optional)</label><input id="callTopic" maxlength="200" placeholder="Gas cylinders, entry gate"></div>
+      <button class="secondary" id="callBtn">Request a call</button>
+      <div id="callList">${(ev.callRequests || []).map((c) => `<div class="muted" data-call="${esc(c.id)}">Call requested from ${esc(nameOf(ev, c.restaurantId))} for ${esc(c.phone)} · ${c.status === "done" ? "called" : "waiting"}</div>`).join("")}</div></div>
+  </div></section>`;
+}
+const nameOf = (ev, rid) => ev.quotes.flatMap((q) => q.parts).find((p) => p.restaurantId === rid)?.restaurantName || (ev.customRequests || []).find((r) => r.restaurantId === rid)?.restaurantName || rid;
+
+function replaceSelect(ev, id) {
+  if (ev.quotes.length < 3) return "";
+  return `<select id="${id}" aria-label="Option to replace"><option value="">Replace which option?</option>${ev.quotes.map((q) => `<option value="${q.id}">Replace ${esc(q.label)} (${inr(q.allInPerHead)})</option>`).join("")}</select>`;
+}
+
+function customRow(r, ev) {
+  const st = { pending: ["Waiting for reply", "orange"], replied: ["Quote received", "green"], declined: ["Declined", "red"], added: ["Added to options", "purple"] }[r.status];
+  return `<div class="list-item" data-cr="${esc(r.id)}"><div style="flex:1"><b>${esc(r.restaurantName)}</b> <span class="badge ${st[1]}">${st[0]}</span><div class="muted">"${esc(r.message)}"</div>
+    ${r.status === "replied" ? `<div style="margin-top:4px"><b>${inr(r.quote.allInPerHead)}</b> per head all-in (${inr(r.reply.pricePerHead)} food) · ${esc(r.reply.menu)}${r.reply.note ? ` · "${esc(r.reply.note)}"` : ""}</div>
+      <div class="row" style="margin-top:6px">${replaceSelect(ev, `crReplace_${r.id}`)}<button class="small" data-add-custom="${esc(r.id)}">Add as an option</button></div>` : ""}
+    ${r.status === "declined" && r.reply?.note ? `<div class="muted">"${esc(r.reply.note)}"</div>` : ""}</div></div>`;
+}
+
+function saveSection(ev, q) {
+  const unsaved = q.parts.filter((p) => !(ev.saved || []).includes(p.restaurantId));
+  if (!unsaved.length) return "";
+  return `<section class="card" id="saveSection"><h2>Save for next year</h2><p class="muted">Add the restaurant to My restaurants with the number you spoke to. It's marked on next year's quotes and kept in "Same as last year".</p>
+    ${unsaved.map((p) => `<div class="row" style="margin-bottom:6px"><b style="min-width:200px">${esc(p.restaurantName)}</b><input data-save-phone="${esc(p.restaurantId)}" placeholder="Contact mobile (optional)" inputmode="numeric"><button class="secondary small" data-save-with-phone="${esc(p.restaurantId)}">Save</button></div>`).join("")}</section>`;
 }
 
 function lockSection(ev, q) {
@@ -236,7 +314,16 @@ function bindEvent(ev, chosen, voteLink) {
 
   $("#copy")?.addEventListener("click", () => { navigator.clipboard?.writeText(voteLink); $("#copy").textContent = "Copied"; });
   $("#requote")?.addEventListener("click", () => act(async () => { await api(`/api/events/${ev.id}/requote`, { method: "POST" }); reload(); }));
-  $("#rebook")?.addEventListener("click", () => act(async () => { await api(`/api/events/${ev.id}/rebook`, { method: "POST" }); reload(); }));
+  document.querySelectorAll("[data-rebook]").forEach((b) => b.addEventListener("click", () => act(async () => { await api(`/api/events/${ev.id}/rebook`, { method: "POST", body: { quoteId: b.dataset.rebook } }); reload(); })));
+  $("#freshQuotes")?.addEventListener("click", () => act(async () => { await api(`/api/events/${ev.id}/requote`, { method: "POST" }); reload(); }));
+  $("#releaseNoReply")?.addEventListener("click", () => act(async () => { await api(`/api/events/${ev.id}/release-noreply`, { method: "POST" }); reload(); }));
+  document.querySelectorAll("[data-save]").forEach((b) => b.addEventListener("click", () => act(async () => { await api("/api/my-restaurants", { method: "POST", body: { restaurantId: b.dataset.save } }); reload(); })));
+  document.querySelectorAll("[data-save-with-phone]").forEach((b) => b.addEventListener("click", () => act(async () => {
+    const rid = b.dataset.saveWithPhone;
+    await api("/api/my-restaurants", { method: "POST", body: { restaurantId: rid, phone: document.querySelector(`[data-save-phone="${rid}"]`).value } }); reload();
+  })));
+  if ($("#pkgList")) loadPackages(ev, act, reload);
+  if ($("#customSection")) bindCustom(ev, chosen, act, reload);
   document.querySelectorAll("[data-choose]").forEach((b) => b.addEventListener("click", () => act(async () => { await api(`/api/events/${ev.id}/choose`, { method: "POST", body: { quoteId: b.dataset.choose } }); reload(); })));
   $("#lockBtn")?.addEventListener("click", () => act(async () => {
     await api(`/api/events/${ev.id}/lock`, { method: "POST", body: { acceptTerms: $("#accept").checked, receiverName: $("#rcvName").value, receiverPhone: $("#rcvPhone").value, gateNote: $("#gate").value } });
@@ -325,4 +412,84 @@ function startTracking(ev, orderId, box, append) {
   };
   tick();
   trackTimer = setInterval(tick, 10000);
+}
+
+
+// ---------------- Build your own package ----------------
+async function loadPackages(ev, act, reload) {
+  let list;
+  try { list = await api(`/api/events/${ev.id}/packages`); } catch (e) { return showError($("#pkgList"), e); }
+  if (!list.length) { $("#pkgList").innerHTML = `<p class="muted">No restaurant near the venue offers packages yet.</p>`; return; }
+  $("#pkgList").innerHTML = list.map((x, i) => `<div class="pkg ${x.fit.ok ? "" : "unavailable"}" data-pkg="${i}">
+    <div class="row" style="justify-content:space-between"><b>${esc(x.package.name)}</b>${x.package.vegOnly ? `<span class="badge green">${dot(true)}Veg only</span>` : ""}</div>
+    <div class="row" style="gap:6px"><span class="muted">${esc(x.restaurantName)}</span> ${ratingChip(x.rating)} ${fssaiBadge(x.fssai)}</div>
+    <div class="muted">${x.package.slots.map((s) => `Pick ${s.pick} ${esc(s.name.toLowerCase())} from ${s.dishes.length}`).join(" · ")}</div>
+    <div><span class="price" style="font-size:22px">${inr(x.preview.allInPerHead)}</span> <span class="muted">per head all-in · ${inr(x.package.pricePerHead)} food</span></div>
+    ${x.preview.withinBudget ? "" : '<span class="badge red">Over budget</span>'}
+    ${x.fit.ok ? `<button class="secondary small" data-open-pkg="${i}">Pick dishes</button>` : `<div class="muted">Not available: ${esc(x.fit.reasons.join(", "))}</div>`}</div>`).join("");
+  document.querySelectorAll("[data-open-pkg]").forEach((b) => b.onclick = () => openBuilder(ev, list[Number(b.dataset.openPkg)], act, reload));
+}
+
+function openBuilder(ev, x, act, reload) {
+  const pkg = x.package;
+  const box = $("#pkgEditor");
+  box.innerHTML = `<div class="card" style="margin-top:14px;background:#fffaf5;box-shadow:none;border:1px solid #f7dcc4" id="builderBox">
+    <div class="row" style="justify-content:space-between"><h3 style="margin:0">${esc(pkg.name)} · ${esc(x.restaurantName)}</h3><button class="ghost small" id="closeBuilder">Close</button></div>
+    ${pkg.vegOnly && ev.brief.nonVegCount ? `<div class="notice">This is a veg-only package, so all ${ev.headcount} people get the veg menu.</div>` : ""}
+    ${pkg.slots.map((sl, i) => `<div class="slot" data-slot="${i}"><div class="slot-head"><b>${esc(sl.name)}</b><span class="badge" data-count="${i}">0 of ${sl.pick} picked</span></div>
+      ${sl.dishes.map((d) => `<label class="pick"><input type="${sl.pick === 1 ? "radio" : "checkbox"}" name="slot_${i}" value="${esc(d.id)}">${dot(d.isVeg)}${esc(d.name)}${d.isBestseller ? ' <span class="bestseller">★ Bestseller</span>' : ""}<span class="mp">menu ${inr(d.menuPrice)}</span></label>`).join("")}</div>`).join("")}
+    <div class="sticky-sum"><div><b style="font-size:18px">${inr(x.preview.allInPerHead)}</b> <span class="muted">per head all-in · total ${inr(x.preview.total)}</span><div class="muted" id="pickState">Pick your dishes</div></div>
+      <div class="row" style="margin-left:auto">${replaceSelect(ev, "pkgReplace")}<button id="addPkg" disabled>Add to comparison</button></div></div>
+    <div id="pkgMsg"></div></div>`;
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+  const update = () => {
+    let complete = true;
+    pkg.slots.forEach((sl, i) => {
+      const inputs = [...box.querySelectorAll(`input[name=slot_${i}]`)];
+      const n = inputs.filter((x) => x.checked).length;
+      if (sl.pick > 1) inputs.forEach((x) => { x.disabled = !x.checked && n >= sl.pick; });
+      box.querySelector(`[data-count="${i}"]`).textContent = `${n} of ${sl.pick} picked`;
+      box.querySelector(`[data-slot="${i}"]`).classList.toggle("done", n === sl.pick);
+      if (n !== sl.pick) complete = false;
+    });
+    $("#addPkg").disabled = !complete;
+    $("#pickState").textContent = complete ? "All courses picked" : "Pick a dish for every course";
+  };
+  box.querySelectorAll("input[type=radio], input[type=checkbox]").forEach((i) => i.onchange = update);
+  $("#closeBuilder").onclick = () => { box.innerHTML = ""; };
+  $("#addPkg").onclick = () => act(async () => {
+    const picks = Object.fromEntries(pkg.slots.map((sl, i) => [i, [...box.querySelectorAll(`input[name=slot_${i}]:checked`)].map((x) => x.value)]));
+    const replaceQuoteId = $("#pkgReplace")?.value || undefined;
+    if (ev.quotes.length >= 3 && !replaceQuoteId) throw new Error("You already have 3 options. Pick which one to replace.");
+    await api(`/api/events/${ev.id}/package-option`, { method: "POST", body: { restaurantId: x.restaurantId, packageId: pkg.id, picks, replaceQuoteId } });
+    await reload();
+    $("#msg").innerHTML = `<div class="ok">Package added to the comparison.</div>`;
+  });
+  update();
+}
+
+// ---------------- Custom quote and call requests ----------------
+async function bindCustom(ev, chosen, act, reload) {
+  const open = await api(`/api/events/${ev.id}/restaurants`).catch(() => []);
+  const opts = (list) => `<option value="">Pick a restaurant</option>` + list.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join("");
+  if ($("#crRest")) $("#crRest").innerHTML = open.length ? opts(open) : `<option value="">No restaurant can take this event</option>`;
+  const callList = [...open];
+  (chosen?.parts || []).forEach((p) => { if (!callList.some((r) => r.id === p.restaurantId)) callList.push({ id: p.restaurantId, name: p.restaurantName }); });
+  $("#callRest").innerHTML = opts(callList);
+  if (chosen && ["locked", "confirmed", "needs_rebook"].includes(ev.status)) $("#callRest").value = chosen.parts[0].restaurantId;
+  $("#crSend")?.addEventListener("click", () => act(async () => {
+    if (!$("#crRest").value) throw new Error("Pick a restaurant for the custom quote.");
+    await api(`/api/events/${ev.id}/custom-requests`, { method: "POST", body: { restaurantId: $("#crRest").value, message: $("#crMsg").value } });
+    await reload(); $("#msg").innerHTML = `<div class="ok">Request sent. You'll get a notification when the restaurant replies.</div>`;
+  }));
+  document.querySelectorAll("[data-add-custom]").forEach((b) => b.addEventListener("click", () => act(async () => {
+    const id = b.dataset.addCustom; const replaceQuoteId = $(`#crReplace_${id}`)?.value || undefined;
+    if (ev.quotes.length >= 3 && !replaceQuoteId) throw new Error("You already have 3 options. Pick which one to replace.");
+    await api(`/api/events/${ev.id}/custom-requests/${id}/add`, { method: "POST", body: { replaceQuoteId } }); reload();
+  })));
+  $("#callBtn").addEventListener("click", () => act(async () => {
+    if (!$("#callRest").value) throw new Error("Pick the restaurant you want a call from.");
+    await api(`/api/events/${ev.id}/call-request`, { method: "POST", body: { restaurantId: $("#callRest").value, name: $("#callName").value, phone: $("#callPhone").value, topic: $("#callTopic").value } });
+    await reload(); $("#msg").innerHTML = `<div class="ok">Call requested. The restaurant has your number.</div>`;
+  }));
 }
