@@ -1,1 +1,5 @@
-{"framework":null,"rewrites":[{"source":"/(.*)","destination":"/api"}],"functions":{"api/index.js":{"includeFiles":"{public,src}/**"}}}
+{
+  "framework": null,
+  "rewrites": [{ "source": "/(.*)", "destination": "/api" }],
+  "functions": { "api/index.js": { "includeFiles": "{public,src,views}/**" } }
+}

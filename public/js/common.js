@@ -88,7 +88,7 @@ export async function renderHeader(active, { audience } = {}) {
   h.innerHTML = `<a class="logo" href="/"><span class="mark">🍽</span>Event Orders <span class="proto">Prototype</span></a>
     <span class="badge ${st.mode === "live" ? "green" : "purple"}" id="mode-badge">${st.mode === "live" ? "Live Swiggy MCP" : "Demo mode (offline Swiggy stand-in)"}</span>
     ${st.mode === "live" && !st.connected && st.authUrl ? `<a class="btn" href="${esc(st.authUrl)}">Sign in to Swiggy</a>` : ""}
-    <nav><a href="/" class="${active === "committee" ? "active" : ""}">Committee</a><a href="/restaurant.html" class="${active === "restaurant" ? "active" : ""}">Restaurant dashboard</a>
+    <nav><a href="/" class="${active === "committee" ? "active" : ""}">Committee</a><a href="/restaurants" class="${active === "restaurant" ? "active" : ""}">Restaurant dashboard</a>
       ${audience ? `<button class="bell" id="bell" aria-label="Notifications">🔔<span class="count hidden" id="bellCount">0</span></button>` : ""}</nav>`;
   document.body.prepend(h);
   const f = document.createElement("footer");
@@ -104,7 +104,7 @@ function startBell(audience) {
   const wrap = document.createElement("div"); wrap.className = "toast-wrap"; document.body.append(wrap);
   let seen = null, items = [], lastTo = null, panel = null;
   const toast = (n) => { const t = document.createElement("div"); t.className = `toast ${n.kind || ""}`; t.dataset.toast = n.id; t.textContent = n.text; wrap.append(t); setTimeout(() => t.remove(), 6000); };
-  const go = (n) => { if (n.eventId && audience() === "committee") location.href = `/#/event/${n.eventId}`; };
+  const go = (n) => { if (n.eventId && audience() === "committee") location.href = `/events/${n.eventId}`; };
   const draw = () => {
     if (!panel) return;
     panel.innerHTML = `<div class="head"><b>Notifications</b><button class="ghost small" id="readAll">Mark all read</button></div>

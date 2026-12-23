@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="description" content="Swiggy Event Orders: book catering for college events from verified Swiggy restaurants. Student prototype.">
+  <meta name="theme-color" content="#fc8019">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Swiggy Event Orders · Restaurant dashboard</title>
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+<main id="app">
+  <div class="row" style="justify-content:space-between">
+    <div><h1>Event orders: restaurant dashboard</h1><p class="muted">In the full product this is a tab in the Swiggy partner app. Pick a restaurant to act as it.</p></div>
+    <div><label for="rest">Restaurant</label><select id="rest"></select></div>
+  </div>
+  <div class="tabs" id="tabs">
+    <button data-tab="inbox" class="active">Bookings</button><button data-tab="requests">Quote and call requests</button><button data-tab="packages">Event packages</button><button data-tab="calendar">Calendar</button><button data-tab="payments">Payments</button>
+    <button data-tab="feedback">Feedback</button><button data-tab="leads">Quiet-month leads</button><button data-tab="settings">Settings</button>
+  </div>
+  <div id="msg"></div>
+  <div id="view"></div>
+</main>
+<script type="module" src="/js/restaurant.js"></script>
+</body>
+</html>

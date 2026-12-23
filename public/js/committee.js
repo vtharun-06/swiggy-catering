@@ -1,5 +1,5 @@
 // Committee app: create an event, compare quotes, vote, lock, manage, and wrap up.
-import { api, inr, when, time, esc, $, showError, statusBadge, renderHeader, dot, ratingChip, fssaiBadge, withSession, openFile, isHostedDemo } from "/common.js";
+import { api, inr, when, time, esc, $, showError, statusBadge, renderHeader, dot, ratingChip, fssaiBadge, withSession, openFile, isHostedDemo } from "/js/common.js";
 
 // Hosted demo: fetch the PDF through the app so the server has this browser's data first.
 document.addEventListener("click", (e) => {
@@ -11,13 +11,29 @@ const app = $("#app");
 let STATUS = {};
 let trackTimer = null;
 
-window.addEventListener("hashchange", route);
+// Routes: "/" is the home page, "/events/:id" is one event. Old "#/event/:id" links are moved to the new address.
+function moveLegacyHash() {
+  const legacy = location.hash.match(/^#\/event\/(\w+)/);
+  if (legacy) history.replaceState(null, "", `/events/${legacy[1]}${location.search}`);
+  return !!legacy;
+}
+moveLegacyHash();
+window.addEventListener("popstate", route);
+window.addEventListener("hashchange", () => { if (moveLegacyHash()) route(); });
+document.addEventListener("click", (e) => {
+  const a = e.target.closest?.("a[data-nav]");
+  if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+  e.preventDefault(); navigate(a.getAttribute("href"));
+});
 (async () => { STATUS = await renderHeader("committee", { audience: () => "committee" }); route(); })();
+
+export function navigate(path) { history.pushState(null, "", path); route(); window.scrollTo(0, 0); }
 
 function route() {
   clearInterval(trackTimer);
-  const m = location.hash.match(/^#\/event\/(\w+)/);
-  if (m) return renderEvent(m[1]);
+  const m = location.pathname.match(/^\/events\/(\w+)\/?$/);
+  if (m) { document.title = "Event · Swiggy Event Orders"; return renderEvent(m[1]); }
+  document.title = "Swiggy Event Orders · Book food for your college event";
   renderHome();
 }
 
@@ -81,7 +97,7 @@ async function renderHome() {
     ev.target.disabled = true; ev.target.textContent = "Finding restaurants…";
     try {
       const e = await api("/api/events", { method: "POST", body: { form, addressId: $("#address").value } });
-      location.hash = `#/event/${e.id}`;
+      navigate(`/events/${e.id}`);
     } catch (e) {
       for (const [k, msg] of Object.entries(e.fields || {})) { const el = document.querySelector(`[data-err="${k}"]`); if (el) el.textContent = msg; }
       showError($("#preview"), e); ev.target.disabled = false; ev.target.textContent = "Get 3 quotes";
@@ -89,7 +105,7 @@ async function renderHome() {
   };
 
   api("/api/events").then((list) => {
-    $("#events").innerHTML = list.length ? list.map((e) => `<div class="list-item"><div><a href="#/event/${e.id}"><b>${esc(e.brief.name)}</b></a> <span class="muted">${esc(e.id)}</span><div class="muted">${when(e.brief.eventTime)} · ${e.headcount} people · ${esc(e.brief.venue || "")}</div></div>${statusBadge(e.status)}</div>`).join("") : "No events yet.";
+    $("#events").innerHTML = list.length ? list.map((e) => `<div class="list-item"><div><a href="/events/${e.id}" data-nav><b>${esc(e.brief.name)}</b></a> <span class="muted">${esc(e.id)}</span><div class="muted">${when(e.brief.eventTime)} · ${e.headcount} people · ${esc(e.brief.venue || "")}</div></div>${statusBadge(e.status)}</div>`).join("") : "No events yet.";
   });
   const drawSaved = () => api("/api/my-restaurants").then((list) => {
     $("#myRestaurants").innerHTML = list.length ? list.map((r) => `<div class="list-item" data-saved="${esc(r.restaurantId)}"><div><b>${esc(r.name)}</b> ${fssaiBadge(r.fssai)}<div class="muted">${r.phone ? `Phone <a href="tel:+91${esc(r.phone)}">${esc(r.phone)}</a>` : "No phone saved"}${r.note ? ` · ${esc(r.note)}` : ""}</div></div><button class="ghost small" data-unsave="${esc(r.restaurantId)}">Remove</button></div>`).join("") : "None saved yet. Save a restaurant from its quote card.";
@@ -116,10 +132,10 @@ async function renderEvent(id) {
   const chosen = ev.quotes.find((q) => q.id === ev.chosenQuoteId);
   const locked = ["locked", "confirmed", "completed", "cancelled", "needs_rebook"].includes(ev.status);
   const tally = Object.fromEntries(ev.quotes.map((q) => [q.id, ev.votes.filter((v) => v.quoteId === q.id).length]));
-  const voteLink = withSession(`${location.origin}/vote.html?e=${ev.id}`);
+  const voteLink = withSession(`${location.origin}/vote/${ev.id}`);
 
   app.innerHTML = `
-    <a href="#/" class="muted">← All events</a>
+    <a href="/" data-nav class="muted">← All events</a>
     <div class="row" style="justify-content:space-between;margin-top:8px"><div><h1>${esc(ev.brief.name)}</h1>
       <div class="muted">${esc(ev.id)} · ${when(ev.brief.eventTime)} · ${ev.headcount} people (veg ${ev.brief.vegCount}, Jain ${ev.brief.jainCount}, vegan ${ev.brief.veganCount}) · ${esc(ev.brief.venue || "")} · budget ${inr(ev.brief.budgetPerHead)} per head</div>${ev.brief.specialRequests ? `<div class="notice" id="specialReq" style="margin-top:6px"><b>Special requests:</b> ${esc(ev.brief.specialRequests)}</div>` : ""}${ev.brief.campusRules ? `<div class="notice purple" id="campusRules" style="margin-top:6px"><b>Campus rules:</b> ${esc(ev.brief.campusRules)}</div>` : ""}</div>
       ${statusBadge(ev.status)}</div>
@@ -269,7 +285,7 @@ function lockSection(ev, q) {
 }
 
 function manageSection(ev, q) {
-  const rsvpLink = withSession(`${location.origin}/rsvp.html?e=${ev.id}`);
+  const rsvpLink = withSession(`${location.origin}/rsvp/${ev.id}`);
   const pending = ev.changes.filter((c) => c.status === "pending_restaurant");
   return `<section class="card"><h2>Before the event</h2>
     ${ev.status === "locked" ? `<div class="notice purple">Waiting for ${q.parts.map((p) => `${esc(p.restaurantName)} (${esc(ev.restaurantResponses?.[p.restaurantId]?.status)})`).join(", ")} to confirm. Restaurants reply within 4 hours or Swiggy moves to the next option.</div>` : `<div class="ok">Confirmed by every restaurant. Advance released (simulated).</div>`}
@@ -352,7 +368,7 @@ function bindEvent(ev, chosen, voteLink) {
   $("#cloneBtn")?.addEventListener("click", () => act(async () => {
     if (!$("#cloneDate").value) throw new Error("Pick the date and time of next year's event.");
     const e = await api(`/api/events/${ev.id}/clone`, { method: "POST", body: { eventTime: new Date($("#cloneDate").value).toISOString(), headcount: Number($("#cloneCount").value) } });
-    location.hash = `#/event/${e.id}`;
+    navigate(`/events/${e.id}`);
   }));
   $("#prepTasting")?.addEventListener("click", () => act(() => orderFlow(ev, "tasting", $("#tastingBox"))));
   $("#prepTopup")?.addEventListener("click", () => act(() => orderFlow(ev, "topup", $("#topupBox"), Number($("#extra").value))));

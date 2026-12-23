@@ -23,8 +23,8 @@ const P = "http://127.0.0.1:4100";
 let ev;
 await step("create event through the page", async () => {
   await p.goto(P + "/");
-  ev = await p.evaluate(async (form) => (await import("/common.js")).api("/api/events", { method: "POST", body: { addressId: "addr_demo_1", form } }), FORM);
-  await p.goto(`${P}/#/event/${ev.id}`); await p.reload(); await p.waitForSelector("[data-choose]", { timeout: 15000 });
+  ev = await p.evaluate(async (form) => (await import("/js/common.js")).api("/api/events", { method: "POST", body: { addressId: "addr_demo_1", form } }), FORM);
+  await p.goto(`${P}/events/${ev.id}`); await p.waitForSelector("[data-choose]", { timeout: 15000 });
 });
 await step("reload event page 6 times (random servers)", async () => {
   for (let i = 0; i < 6; i++) { await p.reload(); await p.waitForSelector("[data-choose]", { timeout: 15000 }); }
@@ -36,12 +36,12 @@ await step("choose and lock", async () => {
   try { await p.waitForSelector("#lockBtn", { timeout: 15000 }); } catch (e) { console.log("ERR:", await p.locator(".error").allTextContents(), await p.evaluate(() => JSON.parse(localStorage.getItem("eo-demo-snapshot")).rev)); throw e; }
   await p.fill("#rcvName", "Kiran"); await p.fill("#rcvPhone", "9800000000"); await p.fill("#gate", "Gate 1"); await p.check("#accept");
   await p.click("#lockBtn"); await p.waitForSelector('[data-status="locked"]', { timeout: 15000 });
-  chosen = (await p.evaluate(async (id) => (await import("/common.js")).api(`/api/events/${id}`), ev.id)).quotes.find((x) => x.id === q);
+  chosen = (await p.evaluate(async (id) => (await import("/js/common.js")).api(`/api/events/${id}`), ev.id)).quotes.find((x) => x.id === q);
 });
 await step("restaurant accepts in another tab", async () => {
   const r = await ctx.newPage(); r.on("dialog", (d) => d.accept());
   for (const part of chosen.parts) {
-    await r.goto(`${P}/restaurant.html?r=${part.restaurantId}`);
+    await r.goto(`${P}/restaurants/${part.restaurantId}`);
     await r.waitForSelector(`[data-event=${ev.id}] [data-respond=accept]`, { timeout: 15000 });
     await r.click(`[data-event=${ev.id}] [data-respond=accept]`);
     await r.waitForSelector(`[data-event=${ev.id}] [data-response]:has-text("accepted")`, { timeout: 15000 });
@@ -59,7 +59,7 @@ await step("approval pack PDF fetched (twice, random servers)", async () => {
   }
 });
 await step("a different browser does not see this event", async () => {
-  const o = await (await b.newContext()).newPage(); await o.goto(`${P}/#/event/${ev.id}`);
+  const o = await (await b.newContext()).newPage(); await o.goto(`${P}/events/${ev.id}`);
   await o.waitForSelector(".error", { timeout: 10000 });
 });
 console.log("hits", hits, "page errors", errs);

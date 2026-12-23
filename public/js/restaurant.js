@@ -1,38 +1,22 @@
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Swiggy Event Orders · Restaurant dashboard</title>
-  <link rel="stylesheet" href="/app.css">
-</head>
-<body>
-<main id="app">
-  <div class="row" style="justify-content:space-between">
-    <div><h1>Event orders: restaurant dashboard</h1><p class="muted">In the full product this is a tab in the Swiggy partner app. Pick a restaurant to act as it.</p></div>
-    <div><label for="rest">Restaurant</label><select id="rest"></select></div>
-  </div>
-  <div class="tabs" id="tabs">
-    <button data-tab="inbox" class="active">Bookings</button><button data-tab="requests">Quote and call requests</button><button data-tab="packages">Event packages</button><button data-tab="calendar">Calendar</button><button data-tab="payments">Payments</button>
-    <button data-tab="feedback">Feedback</button><button data-tab="leads">Quiet-month leads</button><button data-tab="settings">Settings</button>
-  </div>
-  <div id="msg"></div>
-  <div id="view"></div>
-</main>
-<script type="module">
-import { api, inr, when, time, esc, $, showError, statusBadge, renderHeader, dot, fssaiBadge } from "/common.js";
-let rid = null, tab = "inbox";
+import { api, inr, when, time, esc, $, showError, statusBadge, renderHeader, dot, fssaiBadge } from "/js/common.js";
+// Routes: /restaurants, /restaurants/:rid and /restaurants/:rid/:tab
+const TABS = ["inbox", "requests", "packages", "calendar", "payments", "feedback", "leads", "settings"];
+const [, , pathRid, pathTab] = location.pathname.split("/").map(decodeURIComponent);
+let rid = null, tab = TABS.includes(pathTab) ? pathTab : "inbox";
+const syncUrl = () => { if (rid) history.replaceState(null, "", `/restaurants/${encodeURIComponent(rid)}${tab === "inbox" ? "" : "/" + tab}${location.search}`); };
 const st = await renderHeader("restaurant", { audience: () => rid });
 const view = $("#view"), msg = $("#msg");
 const act = async (fn) => { msg.innerHTML = ""; try { await fn(); } catch (e) { showError(msg, e); } };
 
 const list = await api("/api/restaurants");
 $("#rest").innerHTML = list.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}${r.optedIn ? "" : " (not opted in)"}</option>`).join("");
-rid = new URLSearchParams(location.search).get("r") || list[0]?.id;
+rid = (list.some((r) => r.id === pathRid) && pathRid) || list[0]?.id;
+syncUrl();
 if (rid) $("#rest").value = rid;
-$("#rest").onchange = () => { rid = $("#rest").value; st.bell?.refresh(); render(); };
+$("#rest").onchange = () => { rid = $("#rest").value; syncUrl(); st.bell?.refresh(); render(); };
 st.bell?.refresh();
-document.querySelectorAll("#tabs button").forEach((b) => b.onclick = () => { tab = b.dataset.tab; document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("active", x === b)); render(); });
+document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+document.querySelectorAll("#tabs button").forEach((b) => b.onclick = () => { tab = b.dataset.tab; syncUrl(); document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("active", x === b)); render(); });
 render();
 
 async function render() {
@@ -202,6 +186,3 @@ async function settings() {
     msg.innerHTML = `<div class="ok">Settings saved.</div>`;
   });
 }
-</script>
-</body>
-</html>

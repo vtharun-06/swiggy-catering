@@ -1,11 +1,6 @@
-<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RSVP · Swiggy Event Orders</title><link rel="stylesheet" href="/app.css"></head>
-<body><main id="app" style="max-width:560px"></main>
-<script type="module">
-import { api, when, esc, $, showError, renderHeader } from "/common.js";
+import { api, when, esc, $, showError, renderHeader } from "/js/common.js";
 await renderHeader("rsvp");
-const id = new URLSearchParams(location.search).get("e");
+const id = decodeURIComponent(location.pathname.split("/")[2] || "");
 const app = $("#app");
 async function render(note) {
   let ev;
@@ -23,4 +18,3 @@ async function render(note) {
   };
 }
 render();
-</script></body></html>

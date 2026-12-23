@@ -1,5 +1,5 @@
 // Swiggy Event Orders: student prototype server.
-// Committee app at /, restaurant dashboard at /restaurant.html, vote page at /vote.html.
+// Pages: / (committee home), /events/:id, /restaurants[/:rid[/:tab]], /vote/:id, /rsvp/:id. JSON API under /api.
 import express from "express";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -57,6 +57,20 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT, hosted
   const trackCache = new Map(); // orderId -> { at, data }
 
   const app = express();
+  app.disable("x-powered-by");
+  app.set("trust proxy", true);
+  // Security headers. Scripts and styles come only from this site; the app is never framed.
+  app.use((req, res, next) => {
+    res.set({
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+      "X-Frame-Options": "DENY",
+      "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+      "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+    });
+    if (req.secure) res.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    next();
+  });
   if (hosted) {
     app.use((req, res, next) => {
       const sid = String(req.get("x-demo-session") || req.query.s || "").replace(/[^\w-]/g, "").slice(0, 40) || "anon";
@@ -84,12 +98,32 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT, hosted
   if (hosted) {
     app.post("/api/_restore", (req, res) => res.json({ restored: db.restore(req.body?.data) }));
   }
-  app.use(express.static(path.join(here, "public")));
+  app.use(express.static(path.join(here, "public"), { index: false, redirect: false, maxAge: hosted ? "1h" : 0 }));
+
+  // Pages. Each is a small HTML shell; the page script reads its ids from the URL.
+  const VIEWS = path.join(here, "views");
+  const page = (name) => (req, res) => res.set("Cache-Control", "no-cache").sendFile(path.join(VIEWS, `${name}.html`));
+  const ID = "[A-Za-z0-9_-]{1,40}";
+  app.get("/", page("committee"));
+  app.get(new RegExp(`^/events/${ID}/?$`), page("committee"));
+  app.get(new RegExp(`^/restaurants(/${ID}(/[a-z]{1,20})?)?/?$`), page("restaurant"));
+  app.get(new RegExp(`^/vote/${ID}/?$`), page("vote"));
+  app.get(new RegExp(`^/rsvp/${ID}/?$`), page("rsvp"));
+  // Old addresses from earlier versions of the prototype keep working.
+  const keepSession = (req) => (req.query.s ? `?s=${encodeURIComponent(String(req.query.s))}` : "");
+  const enc = (v) => encodeURIComponent(String(v || ""));
+  app.get("/index.html", (req, res) => res.redirect(301, "/" + keepSession(req)));
+  app.get("/restaurant.html", (req, res) => res.redirect(301, (req.query.r ? `/restaurants/${enc(req.query.r)}` : "/restaurants") + keepSession(req)));
+  app.get("/vote.html", (req, res) => res.redirect(301, `/vote/${enc(req.query.e)}` + keepSession(req)));
+  app.get("/rsvp.html", (req, res) => res.redirect(301, `/rsvp/${enc(req.query.e)}` + keepSession(req)));
 
   const wrap = (fn) => async (req, res) => {
     try { await fn(req, res); } catch (e) {
       const status = e instanceof SwiggyError ? 502 : e.status || 500;
-      res.status(status).json({ error: e.message, authUrl: e.authUrl, fields: e.fields });
+      // Expected errors (bad input, not found) explain themselves; unexpected ones are logged and kept generic.
+      if (status >= 500 && !(e instanceof SwiggyError)) console.error(e);
+      const message = status >= 500 && !(e instanceof SwiggyError) ? "Something went wrong on our side. Please try again." : e.message;
+      res.status(status).json({ error: message, authUrl: e.authUrl, fields: e.fields });
     }
   };
   const bad = (msg, status = 400) => Object.assign(new Error(msg), { status });
@@ -824,6 +858,17 @@ export function createApp({ mode = MODE, dataDir = DATA_DIR, port = PORT, hosted
     if (db.data.myRestaurants.length === before) throw bad("Not in your saved restaurants.", 404);
     db.save(); res.json({ ok: true });
   }));
+
+  // Unknown API paths get JSON; unknown pages get a friendly 404 page.
+  app.use("/api", (req, res) => res.status(404).json({ error: "Not found" }));
+  app.use((req, res) => res.status(404).set("Cache-Control", "no-cache").sendFile(path.join(VIEWS, "404.html")));
+  // Bad JSON bodies and anything else that slips through.
+  app.use((err, req, res, next) => {
+    if (err.type === "entity.parse.failed") return res.status(400).json({ error: "The request body is not valid JSON." });
+    if (err.type === "entity.too.large") return res.status(413).json({ error: "The request is too large." });
+    console.error(err);
+    res.status(500).json({ error: "Something went wrong on our side. Please try again." });
+  });
 
   return { app, swiggy, db, runReminders };
 }

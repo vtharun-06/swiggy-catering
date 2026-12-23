@@ -77,9 +77,9 @@ await step("Event form: non-veg count updates live and special requests are coun
 await step("Create event: shortlist + 3 quotes from Swiggy menus, all within budget, all heads covered", async () => {
   await page.selectOption("#address", "addr_demo_2");
   await page.click("#create");
-  await page.waitForURL(/#\/event\/EV/);
+  await page.waitForURL(/\/events\/EV/);
   await page.waitForSelector("[data-quote]");
-  eventId = page.url().match(/event\/(\w+)/)[1];
+  eventId = page.url().match(/events\/(\w+)/)[1];
   const ev = (await api(`/api/events/${eventId}`)).body;
   assert.equal(ev.quotes.length, 3);
   for (const q of ev.quotes) {
@@ -94,7 +94,7 @@ await step("Create event: shortlist + 3 quotes from Swiggy menus, all within bud
 
 await step("Vote page: two members vote, a re-vote replaces the earlier one, empty name is rejected", async () => {
   const v = await ctx.newPage();
-  await v.goto(`${B}/vote.html?e=${eventId}`);
+  await v.goto(`${B}/vote/${eventId}`);
   await v.waitForSelector("#vote");
   await v.click("#vote");
   await v.waitForSelector(".error");
@@ -166,7 +166,7 @@ await step("Restaurant dashboard: request appears with event card; each restaura
   const r = await ctx.newPage();
   r.on("dialog", (dlg) => dlg.accept());
   for (const part of chosen.parts) {
-    await r.goto(`${B}/restaurant.html?r=${part.restaurantId}`);
+    await r.goto(`${B}/restaurants/${part.restaurantId}`);
     await r.waitForSelector(`[data-event=${eventId}]`);
     const card = await r.textContent(`[data-event=${eventId}]`);
     assert.match(card, new RegExp(`${part.heads}`)); assert.match(card, /Kiran/); assert.match(card, /Ready by/); assert.match(card, /Special requests:.*nut allergy/);
@@ -198,7 +198,7 @@ await step("Headcount: +10% goes through; +20% needs restaurant approval; restau
   assert.equal(ch.to, 540);
   const rid = q.parts[0].restaurantId;
   const r = await ctx.newPage();
-  await r.goto(`${B}/restaurant.html?r=${rid}`);
+  await r.goto(`${B}/restaurants/${rid}`);
   await r.waitForSelector(`[data-change="${ch.id}"][data-approve="1"]`);
   await r.click(`[data-change="${ch.id}"][data-approve="1"]`);
   await r.waitForTimeout(500);
@@ -210,7 +210,7 @@ await step("Headcount: +10% goes through; +20% needs restaurant approval; restau
 
 await step("RSVP: members pick diets; labels show on committee page and restaurant card", async () => {
   const p = await ctx.newPage();
-  await p.goto(`${B}/rsvp.html?e=${eventId}`);
+  await p.goto(`${B}/rsvp/${eventId}`);
   for (const [n, diet, allergy] of [["Devika", "jain", ""], ["Arjun", "nonveg", "peanuts"], ["Sara", "vegan", ""]]) {
     await p.fill("#name", n); await p.selectOption("#diet", diet); await p.fill("#allergy", allergy);
     await p.click("#go");
@@ -256,7 +256,7 @@ await step("Past Swiggy orders list shows the real orders", async () => {
 });
 
 await step("After the event: private feedback, status delivered, balance released", async () => {
-  await page.goto(`${B}/#/event/${eventId}`);
+  await page.goto(`${B}/events/${eventId}`);
   await page.waitForSelector("#completeBtn");
   await page.selectOption("#r_temperature", "4"); await page.fill("#r_comment", "Biryani was hot, dessert ran short");
   await page.click("#completeBtn");
@@ -275,8 +275,8 @@ await step("Same as last year: clone creates a new event with fresh quotes", asy
   await page.fill("#cloneDate", local);
   await page.fill("#cloneCount", "500");
   await page.click("#cloneBtn");
-  await page.waitForFunction((id) => location.hash.startsWith("#/event/") && !location.hash.endsWith(id), eventId);
-  const id2 = page.url().match(/event\/(\w+)/)[1];
+  await page.waitForFunction((id) => location.pathname.startsWith("/events/") && !location.pathname.endsWith("/" + id), eventId);
+  const id2 = page.url().match(/events\/(\w+)/)[1];
   const ev2 = (await api(`/api/events/${id2}`)).body;
   assert.equal(ev2.templateOf, eventId); assert.equal(ev2.headcount, 500); assert.ok(ev2.quotes.length >= 1);
   assert.equal(ev2.priceLock.locked, false); // more than 14 days away: ingredient clause applies
@@ -288,11 +288,11 @@ await step("Restaurant declines: committee refunded and rebooks on the next opti
   await api(`/api/events/${e.id}/lock`, { method: "POST", body: { acceptTerms: true, receiverName: "Neha", receiverPhone: "9811111111" } });
   const rid = e.quotes[0].parts[0].restaurantId;
   const r = await ctx.newPage();
-  await r.goto(`${B}/restaurant.html?r=${rid}`);
+  await r.goto(`${B}/restaurants/${rid}`);
   await r.click(`[data-event=${e.id}] [data-respond=decline]`);
   await r.waitForSelector(`[data-event=${e.id}] [data-response]:has-text("declined")`);
   await r.close();
-  await page.goto(`${B}/#/event/${e.id}`);
+  await page.goto(`${B}/events/${e.id}`);
   await page.waitForSelector("#rebookBox [data-rebook]");
   const declined = [rid];
   const offered = await page.$$eval("#rebookBox [data-rebook]", (bs) => bs.map((b) => b.dataset.rebook));
@@ -311,7 +311,7 @@ await step("Committee cancels: charge follows the slab (2 to 7 days = 25%)", asy
   assert.ok(e.quotes.length, "needs at least one quote: " + JSON.stringify(e.excluded));
   await api(`/api/events/${e.id}/choose`, { method: "POST", body: { quoteId: "Q1" } });
   await api(`/api/events/${e.id}/lock`, { method: "POST", body: { acceptTerms: true, receiverName: "Neha", receiverPhone: "9811111111" } });
-  await page.goto(`${B}/#/event/${e.id}`);
+  await page.goto(`${B}/events/${e.id}`);
   await page.waitForSelector("#cancelBtn");
   assert.match(await page.textContent("#cancelCharge"), /25%/);
   await page.click("#cancelBtn");
@@ -331,7 +331,7 @@ await step("Restaurant cancels after accepting: restaurant pays the slab, commit
   const rid = e.quotes[0].parts[0].restaurantId;
   const r = await ctx.newPage();
   r.on("dialog", (dlg) => dlg.accept());
-  await r.goto(`${B}/restaurant.html?r=${rid}`);
+  await r.goto(`${B}/restaurants/${rid}`);
   await r.click(`[data-event=${e.id}] [data-cancel]`);
   await r.waitForSelector(`[data-event=${e.id}] .error`);
   await r.close();
@@ -343,7 +343,7 @@ await step("Restaurant cancels after accepting: restaurant pays the slab, commit
 
 await step("Restaurant settings: validation, then blocking a date removes the restaurant from new quotes", async () => {
   const r = await ctx.newPage();
-  await r.goto(`${B}/restaurant.html?r=demo_r1`);
+  await r.goto(`${B}/restaurants/demo_r1`);
   await r.click('[data-tab="settings"]');
   await r.waitForSelector("#save");
   await r.fill("#maxPerSlot", "9999"); await r.fill("#maxPerDay", "300");
@@ -380,7 +380,7 @@ let pkgEvent;
 await step("Campus rules: saved from the form, shown to the committee; over 300 characters is rejected", async () => {
   pkgEvent = await newEvent();
   assert.equal(pkgEvent.brief.campusRules, "No gas cylinders on campus; enter by Gate 2");
-  await page.goto(`${B}/#/event/${pkgEvent.id}`);
+  await page.goto(`${B}/events/${pkgEvent.id}`);
   await page.waitForSelector("#campusRules");
   assert.match(await page.textContent("#campusRules"), /Gate 2/);
   const r = await api("/api/events", { method: "POST", body: { addressId: "addr_demo_1", form: FORM({ campusRules: "x".repeat(301) }) } });
@@ -443,7 +443,7 @@ await step("Package rules: wrong number of dishes, dishes from another course, d
 await step("Vote page and restaurant card show the package; votes on a replaced option are removed", async () => {
   await api(`/api/events/${pkgEvent.id}/vote`, { method: "POST", body: { name: "Ravi", quoteId: "Q2" } });
   const v = await ctx.newPage();
-  await v.goto(`${B}/vote.html?e=${pkgEvent.id}`);
+  await v.goto(`${B}/vote/${pkgEvent.id}`);
   await v.waitForSelector("#vote");
   assert.match(await v.textContent("#app"), /package "/);
   await v.close();
@@ -458,7 +458,7 @@ await step("Vote page and restaurant card show the package; votes on a replaced 
   await lockEvent(pkgEvent.id, pq.id);
   const rid = pq.parts[0].restaurantId;
   const rp = await ctx.newPage();
-  await rp.goto(`${B}/restaurant.html?r=${rid}`);
+  await rp.goto(`${B}/restaurants/${rid}`);
   await rp.waitForSelector(`[data-event=${pkgEvent.id}] [data-package]`);
   const card = await rp.textContent(`[data-event=${pkgEvent.id}]`);
   assert.match(card, new RegExp(pq.parts[0].package.name)); assert.match(card, /Campus rules:.*Gate 2/);
@@ -471,7 +471,7 @@ await step("Vote page and restaurant card show the package; votes on a replaced 
 await step("Restaurant packages tab: errors listed, then a new package saved and offered to committees", async () => {
   const rp = await ctx.newPage();
   rp.on("dialog", (dlg) => dlg.accept());
-  await rp.goto(`${B}/restaurant.html?r=demo_r2`);
+  await rp.goto(`${B}/restaurants/demo_r2`);
   await rp.click('[data-tab="packages"]');
   await rp.waitForSelector("#newPkg");
   await rp.click("#newPkg");
@@ -507,7 +507,7 @@ await step("Restaurant packages tab: errors listed, then a new package saved and
 let customEvent;
 await step("Custom quote: too-short request refused; restaurant is notified, replies; committee adds it in place of an option", async () => {
   customEvent = await newEvent();
-  await page.goto(`${B}/#/event/${customEvent.id}`);
+  await page.goto(`${B}/events/${customEvent.id}`);
   await page.waitForFunction(() => document.querySelectorAll("#crRest option").length > 1);
   await page.selectOption("#crRest", "demo_r1");
   await page.fill("#crMsg", "short");
@@ -520,7 +520,7 @@ await step("Custom quote: too-short request refused; restaurant is notified, rep
   assert.equal(dup.status, 400);
   assert.ok((await notes("demo_r1")).items.some((n) => /Custom quote request/.test(n.text)));
   const rp = await ctx.newPage();
-  await rp.goto(`${B}/restaurant.html?r=demo_r1`);
+  await rp.goto(`${B}/restaurants/demo_r1`);
   await rp.waitForFunction(() => !document.querySelector("#bellCount").classList.contains("hidden"));
   await rp.click('[data-tab="requests"]');
   await rp.waitForSelector(`[data-custom] [data-reply]`);
@@ -559,7 +559,7 @@ await step("Request a call: bad mobile numbers refused; restaurant sees a tap-to
   await page.click("#callBtn");
   await page.waitForSelector("[data-call]");
   const rp = await ctx.newPage();
-  await rp.goto(`${B}/restaurant.html?r=demo_r1`);
+  await rp.goto(`${B}/restaurants/demo_r1`);
   await rp.click('[data-tab="requests"]');
   await rp.waitForSelector('[data-callreq] a[href="tel:+919876543210"]');
   await rp.click("[data-callreq] [data-called]");
@@ -568,7 +568,7 @@ await step("Request a call: bad mobile numbers refused; restaurant sees a tap-to
 });
 
 await step("My restaurants: save from a quote card, bad phone refused, listed on home with phone, removed", async () => {
-  await page.goto(`${B}/#/event/${customEvent.id}`);
+  await page.goto(`${B}/events/${customEvent.id}`);
   await page.waitForSelector("[data-save]");
   const rid = await page.getAttribute("[data-save]", "data-save");
   await page.click("[data-save]");
@@ -609,7 +609,7 @@ await step("4-hour reminder fires once; committee moves to a backup with a full 
   assert.equal(await count(), late.length);
   assert.equal(await count(), late.length); // not repeated
   assert.ok((await notes(late[0])).items.some((n) => n.eventId === e.id && /Reply overdue/.test(n.text)));
-  await page.goto(`${B}/#/event/${e.id}`);
+  await page.goto(`${B}/events/${e.id}`);
   await page.waitForSelector("#releaseNoReply");
   await page.click("#releaseNoReply");
   await page.waitForSelector("#rebookBox");
@@ -653,14 +653,14 @@ await step("Same as last year carries the package and dishes forward and marks l
   assert.deepEqual(carried.parts[0].package.picks, pq.parts[0].package.picks);
   assert.equal(carried.foodTotal, carried.parts[0].vegPlate.eventPrice * 220);
   assert.ok(c.body.quotes.length <= 3);
-  await page.goto(`${B}/#/event/${c.body.id}`);
+  await page.goto(`${B}/events/${c.body.id}`);
   await page.waitForSelector('[data-quote] .badge:has-text("Booked last year")');
 });
 
 await step("Phone layout: no sideways scrolling on the home, event and restaurant pages", async () => {
   const m = await browser.newPage({ viewport: { width: 390, height: 844 } });
   m.on("pageerror", (e) => consoleErrors.push(e.message));
-  for (const url of [`${B}/`, `${B}/#/event/${customEvent.id}`, `${B}/restaurant.html?r=demo_r1`]) {
+  for (const url of [`${B}/`, `${B}/events/${customEvent.id}`, `${B}/restaurants/demo_r1`]) {
     await m.goto(url);
     await m.waitForSelector("footer.disclaimer");
     await m.waitForTimeout(400);
@@ -675,6 +675,30 @@ await step("Lock refuses a receiver phone that isn't an Indian mobile", async ()
   await api(`/api/events/${e.id}/choose`, { method: "POST", body: { quoteId: "Q1" } });
   const r = await api(`/api/events/${e.id}/lock`, { method: "POST", body: { acceptTerms: true, receiverName: "Neha", receiverPhone: "12345" } });
   assert.equal(r.status, 400); assert.match(r.body.error, /10-digit/);
+});
+
+await step("Routes: clean page URLs, old .html links redirect, 404 page, security headers", async () => {
+  for (const u of ["/", `/events/${eventId}`, "/restaurants", "/restaurants/demo_r1", "/restaurants/demo_r1/packages", `/vote/${eventId}`, `/rsvp/${eventId}`]) {
+    const r = await fetch(B + u); assert.equal(r.status, 200, u); assert.match(r.headers.get("content-type"), /text\/html/);
+    assert.match(r.headers.get("content-security-policy"), /frame-ancestors 'none'/); assert.equal(r.headers.get("x-powered-by"), null);
+  }
+  for (const [from, to] of [["/restaurant.html?r=demo_r2", "/restaurants/demo_r2"], [`/vote.html?e=${eventId}&s=abc123`, `/vote/${eventId}?s=abc123`], [`/rsvp.html?e=${eventId}`, `/rsvp/${eventId}`], ["/index.html", "/"]]) {
+    const r = await fetch(B + from, { redirect: "manual" }); assert.equal(r.status, 301, from); assert.equal(r.headers.get("location"), to);
+  }
+  const nf = await fetch(B + "/no-such-page"); assert.equal(nf.status, 404); assert.match(await nf.text(), /Page not found/);
+  const api404 = await fetch(B + "/api/nope"); assert.equal(api404.status, 404); assert.deepEqual(await api404.json(), { error: "Not found" });
+  const badJson = await fetch(B + "/api/events", { method: "POST", headers: { "content-type": "application/json" }, body: "{oops" });
+  assert.equal(badJson.status, 400); assert.match((await badJson.json()).error, /not valid JSON/);
+  for (const f of ["/restaurant.html", "/views/committee.html", "/server.js", "/data/db-demo.json"]) assert.notEqual((await fetch(B + f, { redirect: "manual" })).status, 200, f);
+  // In-app navigation uses real URLs and the back button works.
+  await page.goto(`${B}/`); await page.click(`a[href="/events/${eventId}"]`);
+  await page.waitForURL(`${B}/events/${eventId}`); await page.waitForSelector("[data-status]");
+  await page.goBack(); await page.waitForURL(`${B}/`); await page.waitForSelector("#eventForm");
+  // An old "#/event/" link lands on the new address.
+  await page.goto(`${B}/#/event/${eventId}`); await page.waitForURL(`${B}/events/${eventId}`);
+  // The restaurant tab is kept in the URL.
+  const rp = await ctx.newPage(); await rp.goto(`${B}/restaurants/demo_r1`); await rp.click('[data-tab="payments"]');
+  await rp.waitForURL(`${B}/restaurants/demo_r1/payments`); await rp.reload(); assert.equal(await rp.getAttribute('[data-tab="payments"]', "class"), "active"); await rp.close();
 });
 
 await step("No JavaScript errors in any page", async () => { assert.deepEqual(consoleErrors, []); });
